@@ -27,6 +27,10 @@ typedef struct {
     jmethodID on_audio_only;
     int h265_enabled;
     int require_pin;
+    /* Display size told to the sender, picked per sender in _report_client_request. */
+    raop_t *raop;
+    int display_w, display_h;   /* any sender */
+    int phone_w, phone_h;       /* an iPhone; 0 = same as any sender */
     char *registered_keys[16];
     int registered_count;
 } android_callback_ctx_t;

@@ -69,6 +69,95 @@ add_library(playfair STATIC
 )
 target_include_directories(playfair PUBLIC ${UXPLAY_LIB}/playfair)
 
+# ---------- UxPlay fixes, applied at configure time ----------
+# The submodule pins a public UxPlay tag, so its sources are patched here instead of carrying a
+# local-only submodule commit. Each patched copy is compiled in place of the submodule file, is
+# regenerated when that file changes, and stops the build if the text to patch is no longer there.
+# After OUT_VAR and FILE_NAME come the fixes for that file, three arguments each: FIND REPLACEMENT WHAT.
+# The arguments are read by position (ARGV<n>), which keeps the semicolons of C code intact.
+function(uxplay_patched_source OUT_VAR FILE_NAME)
+    set(source ${UXPLAY_LIB}/${FILE_NAME})
+    set(patched ${CMAKE_CURRENT_BINARY_DIR}/uxplay_patched/${FILE_NAME})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${source})
+    math(EXPR leftover "(${ARGC} - 2) % 3")
+    if(ARGC LESS 5 OR NOT leftover EQUAL 0)
+        message(FATAL_ERROR "uxplay_patched_source(${FILE_NAME}): each fix is FIND REPLACEMENT WHAT")
+    endif()
+    file(READ ${source} text)
+    math(EXPR last "${ARGC} - 1")
+    foreach(find_at RANGE 2 ${last} 3)
+        math(EXPR replacement_at "${find_at} + 1")
+        math(EXPR what_at "${find_at} + 2")
+        string(REPLACE "${ARGV${find_at}}" "${ARGV${replacement_at}}" fixed "${text}")
+        if(fixed STREQUAL text)
+            message(FATAL_ERROR "UxPlay ${FILE_NAME} changed: the ${ARGV${what_at}} fix no longer applies, review it")
+        endif()
+        set(text "${fixed}")
+    endforeach()
+    # write only on a real change, so an unrelated re-configure does not recompile and relink the library
+    set(on_disk "")
+    if(EXISTS ${patched})
+        file(READ ${patched} on_disk)
+    endif()
+    if(NOT on_disk STREQUAL text)
+        file(WRITE ${patched} "${text}")
+    endif()
+    set(${OUT_VAR} ${patched} PARENT_SCOPE)
+endfunction()
+
+# Reset the mirror decrypt state on re-key. mirror_buffer_init_aes() runs again whenever the client
+# re-SETUPs the mirror stream on a live connection, but it leaves nextDecryptCount (the AES-CTR keystream
+# offset) from the previous stream in place: every packet of the new stream then decrypts to garbage, so
+# the decoder is fed (fed/s > 0) and never emits a frame (out/s = 0).
+# The previous AES context is deliberately NOT freed here (a few hundred bytes per re-key): this runs on
+# the httpd thread, and if a client re-keys without a TEARDOWN first the mirror thread may still be
+# decrypting with it.
+uxplay_patched_source(MIRROR_BUFFER_PATCHED mirror_buffer.c
+    "mirror_buffer->aes_ctx = aes_ctr_init(aeskey_video, aesiv_video);"
+    "mirror_buffer->aes_ctx = aes_ctr_init(aeskey_video, aesiv_video);\n    mirror_buffer->nextDecryptCount = 0;"
+    "re-key")
+
+# Keep the mirror stream when it opens suspended. A codec packet without payload is taken by UxPlay as
+# "the client wants a codec we did not advertise", and it closes the mirror stream for good: black screen
+# with sound until the user reconnects. An iPhone also sends exactly that packet, flagged "stream stops",
+# as its first one when mirroring starts while it has no picture to send (seen on the box, 2026-12-25).
+# That one is now skipped and the stream waits for the client to resume. UxPlay master still has the
+# unpatched check (read 2026-12-25), so updating the submodule does not bring this fix.
+uxplay_patched_source(RAOP_RTP_MIRROR_PATCHED raop_rtp_mirror.c
+    "if (payload_size == 0) {"
+    "if (payload_size == 0 && video_stream_suspended) {\n                    break;   /* patched in CMakeLists.txt: empty \"stream stops\" marker, wait for the resume */\n                }\n                if (payload_size == 0) {"
+    "suspended-start"
+    # A signal that lands on this thread (Android sends one to every thread when it writes the
+    # process's stack traces, for instance while collecting an ANR report) makes select() and recv()
+    # return EINTR. UxPlay takes that for a failure and ends the thread: the picture stops for good.
+    "int sock_err = SOCKET_GET_ERROR();\n            logger_log(raop_rtp_mirror->logger, LOGGER_ERR,\n                       \"raop_rtp_mirror error in select"
+    "int sock_err = SOCKET_GET_ERROR();\n            if (sock_err == EINTR) continue;   /* patched in CMakeLists.txt: a signal is not a failure */\n            logger_log(raop_rtp_mirror->logger, LOGGER_ERR,\n                       \"raop_rtp_mirror error in select"
+    "interrupted wait"
+    "if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK)) continue;"
+    "if (sock_err == SOCKET_ERRORNAME(EAGAIN) || sock_err == SOCKET_ERRORNAME(EWOULDBLOCK) || sock_err == EINTR) continue;"
+    "interrupted read"
+    # Report every hard error on the stream as a lost sender, not only "connection reset". A phone that
+    # leaves the network without closing gives "110 Connection timed out" (the keep-alive got no
+    # answer): UxPlay then ended the stream quietly and kept the session, so the last picture stayed on
+    # the TV until TCP gave up on the control connection, about ten minutes (seen on the box, 2026-12-26).
+    "if (sock_err == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;"
+    "conn_reset = true;   /* patched in CMakeLists.txt: any hard error means the sender is gone */"
+    "lost sender (header)"
+    "if (errno == SOCKET_ERRORNAME(ECONNRESET)) conn_reset = true;"
+    "conn_reset = true;   /* patched in CMakeLists.txt: any hard error means the sender is gone */"
+    "lost sender (payload)")
+
+# The same EINTR handling for the two other threads that wait in select(). In httpd.c it ended the
+# server thread: the app stayed alive and advertised, with nothing listening on the port.
+uxplay_patched_source(HTTPD_PATCHED httpd.c
+    "} else if (nfds_set == -1) {\n            int sock_err = SOCKET_GET_ERROR();"
+    "} else if (nfds_set == -1) {\n            int sock_err = SOCKET_GET_ERROR();\n            if (sock_err == EINTR) continue;   /* patched in CMakeLists.txt: a signal is not a failure */"
+    "interrupted wait")
+uxplay_patched_source(RAOP_RTP_PATCHED raop_rtp.c
+    "int sock_err = SOCKET_GET_ERROR();\n            logger_log(raop_rtp->logger, LOGGER_ERR,\n                       \"raop_rtp error in select"
+    "int sock_err = SOCKET_GET_ERROR();\n            if (sock_err == EINTR) continue;   /* patched in CMakeLists.txt: a signal is not a failure */\n            logger_log(raop_rtp->logger, LOGGER_ERR,\n                       \"raop_rtp error in select"
+    "interrupted wait")
+
 # ---------- UxPlay core (all .c except dnssd.c, replaced by our shim) ----------
 set(AIRPLAY_SOURCES
     ${UXPLAY_LIB}/airplay_video.c
@@ -78,16 +167,16 @@ set(AIRPLAY_SOURCES
     ${UXPLAY_LIB}/fairplay_playfair.c
     ${UXPLAY_LIB}/http_request.c
     ${UXPLAY_LIB}/http_response.c
-    ${UXPLAY_LIB}/httpd.c
+    ${HTTPD_PATCHED}
     ${UXPLAY_LIB}/logger.c
-    ${UXPLAY_LIB}/mirror_buffer.c
+    ${MIRROR_BUFFER_PATCHED}
     ${UXPLAY_LIB}/netutils.c
     ${UXPLAY_LIB}/pairing.c
     ${UXPLAY_LIB}/raop.c
     ${UXPLAY_LIB}/raop_buffer.c
     ${UXPLAY_LIB}/raop_ntp.c
-    ${UXPLAY_LIB}/raop_rtp.c
-    ${UXPLAY_LIB}/raop_rtp_mirror.c
+    ${RAOP_RTP_PATCHED}
+    ${RAOP_RTP_MIRROR_PATCHED}
     ${UXPLAY_LIB}/srp.c
     ${UXPLAY_LIB}/utils.c
 )

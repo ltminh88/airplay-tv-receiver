@@ -41,6 +41,7 @@ import io.github.jqssun.airplay.viewmodel.DebugInfo
 import java.net.NetworkInterface
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.roundToInt
 
 class AirPlayService : Service(), RaopCallbackHandler {
 
@@ -229,9 +230,19 @@ class AirPlayService : Service(), RaopCallbackHandler {
             dm.widthPixels to dm.heightPixels
         }
         videoRenderer.setResolution(w, h)
+        videoRenderer.screenAspect = dm.widthPixels.toFloat() / dm.heightPixels
         _videoResolution.value = "${w}x${h}"
         _videoAspect.value = w.toFloat() / h
         NativeBridge.nativeSetDisplaySize(nativeHandle, w, h, maxFps)
+        // An iPhone fits its whole 19.5:9 screen into the size it is told: told the TV's 16:9 it sends
+        // 1920x886. Told its own shape at the TV's height it sends 2340x1080, whose 16:9 middle is real
+        // 1080p. Only an iPhone gets that size (a Mac would lay out an ultrawide desktop), and only for
+        // "auto": a size set by hand is meant for every sender.
+        if (res == "auto") {
+            val phoneH = minOf(h, PHONE_MAX_HEIGHT)
+            val phoneW = (phoneH * PHONE_ASPECT).roundToInt() and 1.inv()
+            NativeBridge.nativeSetPhoneDisplaySize(nativeHandle, phoneW, phoneH)
+        }
 
         val requestedPort = prefs.getInt(Prefs.SERVER_PORT, Prefs.DEF_SERVER_PORT).coerceIn(1, 65535)
         val port = NativeBridge.nativeStart(nativeHandle, requestedPort)
@@ -304,6 +315,18 @@ class AirPlayService : Service(), RaopCallbackHandler {
         videoRenderer.setSurface(surface)
     }
 
+    /** Turns the picture a quarter turn counter-clockwise, see [VideoRenderer.rotate]. */
+    fun rotateVideo() {
+        videoRenderer.rotate()
+        _publishAspect()
+    }
+
+    /** The layout sizes the video view from this: the picture's shape as shown, turns included. */
+    private fun _publishAspect() {
+        val aspect = videoRenderer.shownAspect
+        if (aspect > 0f) _videoAspect.value = aspect
+    }
+
     override fun onDestroy() {
         stopServer()
         mediaReceiver?.let {
@@ -331,7 +354,7 @@ class AirPlayService : Service(), RaopCallbackHandler {
         clearPin()
         if (!usingScreen && !_audioOnly.value) {
             // pure music streaming (not screen mirroring audio)
-            onAudioOnly(true)
+            _setAudioOnly(true)
         }
         log("Audio format: ct=$ct spf=$spf screen=$usingScreen")
     }
@@ -339,9 +362,9 @@ class AirPlayService : Service(), RaopCallbackHandler {
     override fun onVideoSize(srcW: Float, srcH: Float, w: Float, h: Float) {
         clearPin()
         if (w > 0 && h > 0) {
-            _videoAspect.value = w / h
             _videoResolution.value = "${w.toInt()}x${h.toInt()}"
             videoRenderer.setResolution(w.toInt(), h.toInt())
+            _publishAspect()
         }
         log("Video size: ${srcW}x${srcH} -> ${w}x${h}")
     }
@@ -365,6 +388,7 @@ class AirPlayService : Service(), RaopCallbackHandler {
     override fun onConnectionDestroy() {
         _connectionCount.value = (_connectionCount.value - 1).coerceAtLeast(0)
         if (_connectionCount.value == 0) {
+            videoRenderer.endSession()
             _audioOnly.value = false
             _trackInfo.value = TrackInfo()
             _positionMs.value = 0
@@ -376,6 +400,22 @@ class AirPlayService : Service(), RaopCallbackHandler {
 
     override fun onConnectionReset(reason: Int) {
         log("Connection reset: $reason")
+        // This runs on the UxPlay thread that noticed the loss, and closing the connections waits for
+        // that thread to end: do it from the main thread, where stopServer() runs too.
+        Handler(Looper.getMainLooper()).post { _dropConnections() }
+    }
+
+    /**
+     * The sender is gone without closing its connections (it left the network). They would stay open,
+     * with the last picture on screen, until TCP gives up after about ten minutes. Close them now, as
+     * UxPlay's own program does: every connection ends through [onConnectionDestroy].
+     */
+    private fun _dropConnections() {
+        if (nativeHandle == 0L || _serverState.value != ServerState.RUNNING) return
+        if (_connectionCount.value == 0) return   // already closed the ordinary way
+        if (NativeBridge.nativeResetConnections(nativeHandle) >= 0) return
+        log("Could not listen again after a lost connection")
+        stopServer()
     }
 
     override fun onDisplayPin(pin: String) {
@@ -418,7 +458,16 @@ class AirPlayService : Service(), RaopCallbackHandler {
         log("DACP: $dacpId")
     }
 
+    /** Native signal: the mirror video stream started (false) or stopped (true). */
     override fun onAudioOnly(audioOnly: Boolean) {
+        // The decoder and its cached keyframe belong to one mirror stream. Without this the next stream
+        // (maybe another device, another frame size) was fed into the previous stream's decoder, and the
+        // previous stream's last keyframe was shown as the first picture of the new one.
+        if (audioOnly) videoRenderer.endSession()
+        _setAudioOnly(audioOnly)
+    }
+
+    private fun _setAudioOnly(audioOnly: Boolean) {
         val prev = _audioOnly.value
         _audioOnly.value = audioOnly
         if (audioOnly && !prev) {
@@ -629,6 +678,9 @@ class AirPlayService : Service(), RaopCallbackHandler {
 
     companion object {
         private const val TAG = "AirPlayService"
+        /** Display size told to an iPhone: its own screen shape, at most this high. */
+        private const val PHONE_ASPECT = 19.5 / 9
+        private const val PHONE_MAX_HEIGHT = 1080
         private const val CHANNEL_ID = "airplay_service"
         private const val NOTIFICATION_ID = 1
         const val ACTION_PLAY_PAUSE = "io.github.jqssun.airplay.PLAY_PAUSE"

@@ -49,7 +49,9 @@
             android:name=".BootReceiver"
             android:enabled="true"
             android:exported="true">
-            <intent-filter>
+            <!-- Android hands the boot broadcast to one app after another, highest priority first. At
+                 the default priority the X96Air reached this app 2.5 minutes after the first one. -->
+            <intent-filter android:priority="999">
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <!-- Many Amlogic / cheap TV boxes emit a fast-boot signal instead of BOOT_COMPLETED -->

@@ -3,6 +3,7 @@ package io.github.jqssun.airplay.renderer
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.GLES20
+import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -51,6 +52,29 @@ class GlSharpenRenderer {
     @Volatile var isValid: Boolean = false
         private set
 
+    /** Width / height of the stream's visible picture, before [quarterTurns]. Set before [init]. */
+    @Volatile var videoAspect: Float = 0f
+
+    /** Quarter turns counter-clockwise the picture is shown with, 0..3. Set from any thread. */
+    @Volatile var quarterTurns: Int = 0
+
+    /** Told the time stamp of every frame this stage has drawn, see [LatencyMeter]. */
+    @Volatile internal var drawnLate: LatencyMeter? = null
+
+    /**
+     * Width / height of the screen the picture ends up on, 0 when unknown. Only used to work out which
+     * part of the picture hangs off that screen once it is zoomed to fill it, see [canFillScreen].
+     */
+    @Volatile var screenAspect: Float = 0f
+
+    /**
+     * True while that part is black, so zooming the picture to fill the screen loses nothing: a 16:9
+     * film on a 19.5:9 phone held sideways arrives with the phone's own black bars left and right.
+     * Always false for a picture that already has the screen's shape.
+     */
+    @Volatile var canFillScreen: Boolean = false
+        private set
+
     // ---- GL / EGL state (touched only on glThread) ----------------------------------------
 
     private var glThread: HandlerThread? = null
@@ -76,12 +100,23 @@ class GlSharpenRenderer {
 
     private var texWidth: Int = 0
     private var texHeight: Int = 0
-    // Actual output (display) surface size, queried from EGL. The GL viewport MUST match the output
-    // surface, NOT the video size. Using the video size worked by luck for landscape macOS (video ~= the
-    // 16:9 surface) but for a PORTRAIT iPhone frame (e.g. 498x1080) it rendered the quad into a tiny
-    // 512x1088 region of the surface → the image appeared zoomed into a vertical column on the left.
-    private var surfaceWidth: Int = 0
-    private var surfaceHeight: Int = 0
+    // Size of the output surface the viewport was last set to; re-read every frame, see _onFrame.
+    private var viewportWidth: Int = 0
+    private var viewportHeight: Int = 0
+    private val surfaceSize = IntArray(1)
+    private val texMatrix = FloatArray(16)
+    private var swapFailures: Int = 0
+
+    // Picture placement: quarter turns and cover-crop, applied to the texture coordinates per draw.
+    private val pictureMatrix = FloatArray(16)
+    private val uvMatrix = FloatArray(16)
+
+    // Black overhang detection, see _checkOverhang.
+    private var framesSinceFillCheck: Int = 0
+    private var blackChecksInRow: Int = 0
+    private var brightChecksInRow: Int = 0
+    private var readBuf: java.nio.ByteBuffer? = null
+    private var readBytes = ByteArray(0)
 
     // Full-screen quad vertex buffer, allocated ONCE in _initGl and reused every frame. The previous
     // code allocated a fresh direct ByteBuffer per frame (60/s) — that GC churn periodically stalled
@@ -251,15 +286,15 @@ class GlSharpenRenderer {
         eglSurface = surface
 
         check(egl.eglMakeCurrent(display, surface, surface, context)) { "eglMakeCurrent failed" }
-
-        // Query the ACTUAL output surface size (the SurfaceView's buffer, already sized to the video
-        // aspect by the Compose layout). The viewport must match this, not the video size — otherwise a
-        // portrait frame renders into a small corner region (the "left column" bug on iPhone).
-        val sw = IntArray(1); val sh = IntArray(1)
-        egl.eglQuerySurface(display, surface, EGL10.EGL_WIDTH, sw)
-        egl.eglQuerySurface(display, surface, EGL10.EGL_HEIGHT, sh)
-        surfaceWidth = if (sw[0] > 0) sw[0] else width
-        surfaceHeight = if (sh[0] > 0) sh[0] else height
+        // Swap without waiting for the display: with the default interval of 1, eglSwapBuffers blocks
+        // until the screen has taken the previous picture, and frames queue up behind it (about 48 ms
+        // from decoder output to the end of the swap at 60 fps, measured on the box, 2026-12-26). With 0
+        // the newest picture replaces one that has not been shown yet, which is what the direct
+        // decoder-to-surface path does too. EGL10 has no call for it; EGL14 sets it for the surface that
+        // is current on this thread.
+        if (!EGL14.eglSwapInterval(EGL14.eglGetCurrentDisplay(), 0)) {
+            Log.w(TAG, "eglSwapInterval(0) refused: 0x${Integer.toHexString(egl.eglGetError())}")
+        }
 
         // --- OES texture & SurfaceTexture ---
         val texIds = IntArray(1)
@@ -298,9 +333,28 @@ class GlSharpenRenderer {
             .asFloatBuffer()
             .also { it.put(QUAD_VERTS); it.position(0) }
 
-        // Viewport = OUTPUT surface size (fills it, exactly like MediaCodec's direct-to-Surface scaling).
-        GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight)
-        Log.i(TAG, "GlSharpen init OK tex=${width}x${height} surface=${surfaceWidth}x${surfaceHeight}")
+        viewportWidth = 0
+        viewportHeight = 0
+        _fitViewportToSurface(display, surface)
+        Log.i(TAG, "GlSharpen init OK tex=${width}x${height} surface=${viewportWidth}x${viewportHeight}")
+    }
+
+    /**
+     * The viewport must cover the OUTPUT surface, not the video. Their sizes only match by luck (a 16:9
+     * stream on a 16:9 screen), and the UI resizes the surface AFTER this stage was created whenever the
+     * stream's aspect changes (portrait iPhone, rotation). With the video size the picture was drawn
+     * into a corner of the surface or cropped by it. Two EGL queries per frame are free next to a draw.
+     */
+    private fun _fitViewportToSurface(display: EGLDisplay, surface: EGLSurface) {
+        if (!egl.eglQuerySurface(display, surface, EGL10.EGL_WIDTH, surfaceSize)) return
+        val w = surfaceSize[0]
+        if (!egl.eglQuerySurface(display, surface, EGL10.EGL_HEIGHT, surfaceSize)) return
+        val h = surfaceSize[0]
+        if (w <= 0 || h <= 0 || (w == viewportWidth && h == viewportHeight)) return
+        if (viewportWidth != 0) Log.i(TAG, "output surface ${viewportWidth}x${viewportHeight} -> ${w}x${h}")
+        viewportWidth = w
+        viewportHeight = h
+        GLES20.glViewport(0, 0, w, h)
     }
 
     /** Called on the GL thread by the SurfaceTexture frame-available listener. */
@@ -314,15 +368,12 @@ class GlSharpenRenderer {
             // Context was made current once in _initGl on this dedicated GL thread and stays current —
             // no per-frame eglMakeCurrent (that JNI call per frame added avoidable overhead).
             st.updateTexImage()
-
-            val texMatrix = FloatArray(16)
             st.getTransformMatrix(texMatrix)
 
+            _fitViewportToSurface(display, surface)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glUseProgram(shaderProgram)
 
-            // Upload SurfaceTexture transform (crop + flip baked in by the platform).
-            GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
             GLES20.glUniform1f(uStrength, strength.coerceIn(0f, 1f))
             GLES20.glUniform2f(uTexelSize, 1f / texWidth, 1f / texHeight)
             GLES20.glUniform1f(uContrast, contrast)
@@ -342,14 +393,138 @@ class GlSharpenRenderer {
             GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, stride, buf)
             GLES20.glEnableVertexAttribArray(aTexCoord)
 
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            val turns = quarterTurns and 3
+            val shownAspect = if (turns % 2 == 0) videoAspect else if (videoAspect > 0f) 1f / videoAspect else 0f
+            if (_fillCheckDue(shownAspect)) _checkOverhang(turns, shownAspect)
 
-            egl.eglSwapBuffers(display, surface)
+            // The picture covers the surface, whatever shape the UI gave it: exactly, when the surface
+            // has the picture's shape (letterboxed view), centre-cropped when it is the whole screen.
+            var shownX = 1f
+            var shownY = 1f
+            if (shownAspect > 0f && viewportHeight > 0) {
+                val surfaceAspect = viewportWidth.toFloat() / viewportHeight
+                if (surfaceAspect < shownAspect) shownX = surfaceAspect / shownAspect
+                else shownY = shownAspect / surfaceAspect
+            }
+            _drawPicture(turns, shownX, shownY)
+
+            if (egl.eglSwapBuffers(display, surface)) {
+                swapFailures = 0
+                // A frame the decoder renders carries its presentation time as the buffer's time stamp.
+                drawnLate?.add(st.timestamp / 1_000_000)
+            } else if (++swapFailures >= MAX_SWAP_FAILURES) {
+                // The output surface is gone or broken: nothing reaches the screen any more. Say so and
+                // stop, VideoRenderer rebuilds the path when it sees isValid == false. One failed swap
+                // alone can be transient, so only a run of them counts.
+                Log.e(TAG, "eglSwapBuffers failed $swapFailures times: 0x${Integer.toHexString(egl.eglGetError())}")
+                isValid = false
+            }
         } catch (t: Throwable) {
             // Do not crash the GL thread; mark invalid so VideoRenderer stops using the path.
             Log.e(TAG, "GL frame error: ${t.message}")
             isValid = false
         }
+    }
+
+    /**
+     * Draws the picture over the whole viewport, turned by [turns] quarter turns counter-clockwise and showing
+     * only the centred [shownX] x [shownY] fraction of it (1 = all). Turn and crop go into the texture
+     * coordinates in front of the SurfaceTexture's own transform.
+     */
+    private fun _drawPicture(turns: Int, shownX: Float, shownY: Float) {
+        Matrix.setIdentityM(pictureMatrix, 0)
+        Matrix.translateM(pictureMatrix, 0, 0.5f, 0.5f, 0f)
+        // Negative angle = counter-clockwise on screen, checked on the box with a screenshot.
+        Matrix.rotateM(pictureMatrix, 0, -90f * turns, 0f, 0f, 1f)
+        Matrix.scaleM(pictureMatrix, 0, shownX, shownY, 1f)
+        Matrix.translateM(pictureMatrix, 0, -0.5f, -0.5f, 0f)
+        Matrix.multiplyMM(uvMatrix, 0, texMatrix, 0, pictureMatrix, 0)
+        GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, uvMatrix, 0)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    /** The share of the picture, per side, that hangs off the screen once it is zoomed to fill it. */
+    private fun _overhang(shownAspect: Float): Float {
+        if (shownAspect <= 0f || screenAspect <= 0f) return 0f
+        val kept = if (shownAspect > screenAspect) screenAspect / shownAspect else shownAspect / screenAspect
+        return (1f - kept) / 2f
+    }
+
+    /** True on the frames that should run [_checkOverhang]. Resets the verdict when there is no overhang. */
+    private fun _fillCheckDue(shownAspect: Float): Boolean {
+        if (_overhang(shownAspect) < MIN_OVERHANG) {
+            blackChecksInRow = 0
+            canFillScreen = false
+            return false
+        }
+        if (++framesSinceFillCheck < FILL_CHECK_EVERY) return false
+        framesSinceFillCheck = 0
+        return true
+    }
+
+    /**
+     * Updates [canFillScreen]. The overhang is a band along the left and right edges when the picture is
+     * wider than the screen, along the top and bottom when it is narrower.
+     *
+     * The whole picture is drawn once more, small, into a corner of the back buffer and the two bands
+     * are read back from there; the frame proper is drawn over it afterwards, so it is never seen. Small
+     * keeps the read-back to a few kilobytes on a weak box GPU and still catches thin things such as a
+     * player's time read-out, which a handful of sampled lines at full size did not. It has to be a
+     * separate draw because a zoomed picture leaves the bands off the surface altogether.
+     *
+     * Going to "black" takes longer than leaving it, so a dark scene cut does not make the picture pump.
+     */
+    private fun _checkOverhang(turns: Int, shownAspect: Float) {
+        val w = minOf(CHECK_WIDTH, viewportWidth)
+        val h = minOf(CHECK_HEIGHT, viewportHeight)
+        val sideBands = shownAspect > screenAspect
+        // One pixel less than the band, to stay off the picture's own edge, which filtering smears.
+        val band = ((if (sideBands) w else h) * _overhang(shownAspect)).toInt() - 1
+        if (band < 1) return
+
+        GLES20.glViewport(0, 0, w, h)
+        _drawPicture(turns, 1f, 1f)
+        val black = if (sideBands) {
+            _isBlack(0, 0, band, h) && _isBlack(w - band, 0, band, h)
+        } else {
+            _isBlack(0, 0, w, band) && _isBlack(0, h - band, w, band)
+        }
+        GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
+
+        if (black) {
+            brightChecksInRow = 0
+            if (++blackChecksInRow >= BLACK_CHECKS_TO_FILL && !canFillScreen) {
+                canFillScreen = true
+                Log.i(TAG, "${if (sideBands) "side" else "top and bottom"} bands black " +
+                    "(${(_overhang(shownAspect) * 100).toInt()}% each) -> picture can fill the screen")
+            }
+        } else {
+            blackChecksInRow = 0
+            if (++brightChecksInRow >= BRIGHT_CHECKS_TO_FIT && canFillScreen) {
+                canFillScreen = false
+                Log.i(TAG, "bands in use -> whole picture")
+            }
+        }
+    }
+
+    /** True when the given rectangle of the back buffer is black, bar [BRIGHT_PIXELS_ALLOWED] pixels. */
+    private fun _isBlack(x: Int, y: Int, w: Int, h: Int): Boolean {
+        val bytes = w * h * 4
+        val buf = readBuf?.takeIf { it.capacity() >= bytes }
+            ?: java.nio.ByteBuffer.allocateDirect(bytes).also { readBuf = it; readBytes = ByteArray(bytes) }
+        buf.clear()
+        GLES20.glReadPixels(x, y, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+        buf.get(readBytes, 0, bytes)
+        var bright = 0
+        var p = 0
+        while (p < bytes) {
+            val r = readBytes[p].toInt() and 0xFF
+            val g = readBytes[p + 1].toInt() and 0xFF
+            val b = readBytes[p + 2].toInt() and 0xFF
+            if ((r > BLACK_MAX || g > BLACK_MAX || b > BLACK_MAX) && ++bright > BRIGHT_PIXELS_ALLOWED) return false
+            p += 4
+        }
+        return true
     }
 
     /** Compile + link a GLES2 program; throws on any error. Called on GL thread. */
@@ -416,5 +591,17 @@ class GlSharpenRenderer {
 
     companion object {
         private const val TAG = "GlSharpenRenderer"
+        private const val MAX_SWAP_FAILURES = 3
+
+        // Black overhang detection. A phone held sideways on a 16:9 screen has 9% of its picture hanging
+        // off each side; much less than that is not worth a zoom.
+        private const val MIN_OVERHANG = 0.02f
+        private const val FILL_CHECK_EVERY = 6         // frames, ~5 checks a second at 30fps
+        private const val BLACK_CHECKS_TO_FILL = 6     // ~1.2s of black bands before zooming in
+        private const val BRIGHT_CHECKS_TO_FIT = 2     // ~0.4s of something in the bands before zooming out
+        private const val CHECK_WIDTH = 480            // size of the small copy the bands are read from
+        private const val CHECK_HEIGHT = 270
+        private const val BLACK_MAX = 32               // 0..255, above encoder noise on a black bar
+        private const val BRIGHT_PIXELS_ALLOWED = 3    // per band, in the small copy
     }
 }

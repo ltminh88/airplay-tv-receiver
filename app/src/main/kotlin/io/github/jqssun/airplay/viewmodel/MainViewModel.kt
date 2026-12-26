@@ -134,6 +134,13 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     private val _autoFullscreen = MutableStateFlow(prefs.getBoolean(Prefs.AUTO_FULLSCREEN, Prefs.DEF_AUTO_FULLSCREEN))
     val autoFullscreen: StateFlow<Boolean> = _autoFullscreen.asStateFlow()
 
+    private val _autoFill = MutableStateFlow(prefs.getBoolean(Prefs.AUTO_FILL, Prefs.DEF_AUTO_FILL))
+    val autoFill: StateFlow<Boolean> = _autoFill.asStateFlow()
+
+    /** Zooming the picture to fill the screen would only cut off black bars. */
+    private val _canFillScreen = MutableStateFlow(false)
+    val canFillScreen: StateFlow<Boolean> = _canFillScreen.asStateFlow()
+
     private val _autoAudioMode = MutableStateFlow(prefs.getBoolean(Prefs.AUTO_AUDIO_MODE, Prefs.DEF_AUTO_AUDIO_MODE))
     val autoAudioMode: StateFlow<Boolean> = _autoAudioMode.asStateFlow()
 
@@ -272,6 +279,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     fun setAudioLatencyMs(v: Int) { _audioLatencyMs.value = v; prefs.edit().putInt(Prefs.AUDIO_LATENCY_MS, v).apply() }
     fun setIdlePreview(v: Boolean) { _idlePreview.value = v; prefs.edit().putBoolean(Prefs.IDLE_PREVIEW, v).apply() }
     fun setAutoFullscreen(v: Boolean) { _autoFullscreen.value = v; prefs.edit().putBoolean(Prefs.AUTO_FULLSCREEN, v).apply() }
+    fun setAutoFill(v: Boolean) { _autoFill.value = v; prefs.edit().putBoolean(Prefs.AUTO_FILL, v).apply() }
     fun setAutoAudioMode(v: Boolean) { _autoAudioMode.value = v; prefs.edit().putBoolean(Prefs.AUTO_AUDIO_MODE, v).apply() }
     fun setLaunchOnConnect(v: Boolean) { _launchOnConnect.value = v; prefs.edit().putBoolean(Prefs.LAUNCH_ON_CONNECT, v).apply() }
     fun setDebugEnabled(v: Boolean) { _debugEnabled.value = v; prefs.edit().putBoolean(Prefs.DEBUG_ENABLED, v).apply() }
@@ -311,6 +319,11 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
         service?.setVideoSurface(null)
     }
 
+    fun rotateVideo() {
+        service?.rotateVideo()
+        updateFromService()
+    }
+
     // dacp controls
     fun dacpPlayPause() { service?.togglePlayPause() }
     fun dacpNext() { service?.dacpController?.nextItem() }
@@ -330,6 +343,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
             _connectionCount.value = it.connectionCount.value
             _videoAspect.value = it.videoAspect.value
             _videoResolution.value = it.videoResolution.value
+            _canFillScreen.value = it.videoRenderer.canFillScreen
             _audioOnly.value = it.audioOnly.value
             _trackInfo.value = it.trackInfo.value
             _positionMs.value = it.currentPositionMs()

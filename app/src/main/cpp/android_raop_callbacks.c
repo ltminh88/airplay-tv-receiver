@@ -82,6 +82,18 @@ static void _video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *data
     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
     JNIEnv *env = _get_env(ctx);
     if (!env || !data->data || data->data_len <= 0) return;
+    /* raop_rtp_mirror marks an undecryptable packet by setting byte 0 (the start code) to 1. Feeding it
+       to the decoder only poisons it: input is accepted, no frame ever comes out. */
+    static unsigned dropped_in_row = 0;   /* only the single mirror thread touches it */
+    if (data->data[0]) {
+        /* log the first drop of a run and then every 120th, so logcat is not flooded */
+        if (dropped_in_row++ % 120 == 0) {
+            LOGE("video packet decryption failed, dropping %d bytes (%u in a row)",
+                 data->data_len, dropped_in_row);
+        }
+        return;
+    }
+    dropped_in_row = 0;
 
     jbyteArray arr = (*env)->NewByteArray(env, data->data_len);
     (*env)->SetByteArrayRegion(env, arr, 0, data->data_len, (jbyte *)data->data);
@@ -147,6 +159,20 @@ static void _display_pin(void *cls, char *pin) {
 /* Stubs for less critical callbacks */
 static void _noop(void *cls) { (void)cls; }
 static void _noop_teardown(void *cls, bool *a, bool *b) { (void)cls; (void)a; (void)b; }
+/* A sender names its model in its first SETUP and only then asks for the display size (the full
+ * GET /info; the one before pairing carries the TXT record only), so the size can suit the sender:
+ * an iPhone fits its whole screen into the size it is told, a Mac lays out a desktop of that size. */
+static void _report_client_request(void *cls, char *deviceid, char *model, char *name, bool *admit) {
+    android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+    int phone = model && strncmp(model, "iPhone", 6) == 0 && ctx->phone_w > 0 && ctx->phone_h > 0;
+    int w = phone ? ctx->phone_w : ctx->display_w;
+    int h = phone ? ctx->phone_h : ctx->display_h;
+    if (!ctx->raop || w <= 0 || h <= 0) return;
+    raop_set_plist(ctx->raop, "width", w);
+    raop_set_plist(ctx->raop, "height", h);
+    LOGI("sender %s: display size %dx%d", model ? model : "(no model)", w, h);
+}
+
 static void _video_pause(void *cls) { LOGI("video_pause"); }
 static void _video_resume(void *cls) { LOGI("video_resume"); }
 static void _conn_feedback(void *cls) { (void)cls; }
@@ -251,6 +277,7 @@ void android_callbacks_fill(raop_callbacks_t *cbs, android_callback_ctx_t *ctx) 
     cbs->audio_set_progress = _audio_set_progress;
     cbs->audio_get_format = _audio_get_format;
     cbs->video_report_size = _video_report_size;
+    cbs->report_client_request = _report_client_request;
     cbs->mirror_video_running = _mirror_video_running;
     cbs->display_pin = _display_pin;
     cbs->video_set_codec = _video_set_codec;

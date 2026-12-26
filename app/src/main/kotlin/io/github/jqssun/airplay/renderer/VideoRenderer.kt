@@ -5,9 +5,12 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.ArrayDeque
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Async (callback-based) H.264/H.265 decoder → Surface.
@@ -61,6 +64,15 @@ class VideoRenderer {
     private var cachedKeyframe: ByteArray? = null
     private var cachedKeyframePts: Long = 0
     private var cachedKeyframeH265 = false
+    // The stream since the cached keyframe, kept while it is short (STREAM_LOG_MAX_*). A decoder that
+    // starts later than the keyframe (the surface was not up yet, the UI swapped surfaces, a stuck
+    // decoder was replaced) is brought in sync by replaying it. Without it the decoder gets live frames
+    // on top of a stale keyframe: a corrupt picture until the next IDR, which the sender only sends at
+    // stream start and on a size change. streamLogComplete = the log is every frame since the keyframe;
+    // false once the stream outgrew the bounds, then a late decoder can no longer start cleanly.
+    private val streamLog = ArrayDeque<Frame>()
+    private var streamLogBytes = 0L
+    private var streamLogComplete = false
 
     // stats
     @Volatile var fps = 0; private set
@@ -94,6 +106,15 @@ class VideoRenderer {
     @Volatile private var _waitingForKeyframe = false
     private var _waitingSecs = 0   // bound the keyframe-resync wait so it can never freeze forever
     private var _consecutiveRestarts = 0   // cap watchdog restarts so a true HW wedge can't thrash-loop
+    private var _healthySecs = 0           // seconds with decoder output since the last restart
+    private var _outputAtLastResync = -1L  // _outputTotal at the previous backlog hard-resync
+    private var _codecRetryAtMs = 0L       // earliest time to retry a decoder start that failed
+    private var _inputCapacityLogged = false
+    // How late frames are, against the sender's own time stamp, at three points: handed to this class,
+    // out of the decoder, drawn by the GL stage. The differences are the time each stage takes.
+    private val arriveLate = LatencyMeter()
+    private val decodedLate = LatencyMeter()
+    private val drawnLate = LatencyMeter()
 
     var enforceSdr = true
     var keyAllowFrameDrop = true
@@ -110,7 +131,58 @@ class VideoRenderer {
     var sharpenStrength = 0.5f
     var sharpenContrast = 1.0f      // 1.0 = unchanged; >1 = punchier
     var sharpenSaturation = 1.0f    // 1.0 = unchanged; >1 = richer color (fixes washed-out look)
-    private var glSharpen: GlSharpenRenderer? = null
+    @Volatile private var glSharpen: GlSharpenRenderer? = null
+
+    /** Screen width / height, for the GL stage's fill detection. 0 = unknown, detection off. */
+    @Volatile var screenAspect = 0f
+
+    /**
+     * True while the picture does not have the screen's shape and the part that would hang off the screen
+     * is black, so the UI can zoom it to fill the screen. Needs the GL path. Safe to read from any thread.
+     */
+    val canFillScreen: Boolean get() = glSharpen?.canFillScreen == true
+
+    /** Quarter turns counter-clockwise the picture is shown with, see [rotate]. */
+    @Volatile var quarterTurns = 0
+        private set
+
+    /** Picture width / height as shown, i.e. after [quarterTurns]. 0 before the first stream. */
+    val shownAspect: Float
+        get() {
+            val w = videoWidth
+            val h = videoHeight
+            if (w <= 0 || h <= 0) return 0f
+            return if (quarterTurns % 2 == 0) w.toFloat() / h else h.toFloat() / w
+        }
+
+    /**
+     * Turns the picture a quarter turn counter-clockwise. For a sender that delivers a picture lying on
+     * its side with nothing in the stream to say so: an iPhone does for some clips played from Photos,
+     * turned clockwise, so one press puts it right. The turn lasts until the stream changes size or
+     * ends, see [setResolution]. Needs the GL path.
+     */
+    fun rotate() = synchronized(lock) {
+        if (glSharpen == null) {
+            Log.w(TAG, "cannot turn the picture without the GL path")
+            return@synchronized
+        }
+        _setTurns((quarterTurns + 1) % 4)
+        Log.i(TAG, "picture turned to ${quarterTurns * 90} degrees for ${videoWidth}x${videoHeight}")
+    }
+
+    /** Caller holds [lock]. */
+    private fun _setTurns(turns: Int) {
+        quarterTurns = turns
+        glSharpen?.quarterTurns = turns
+    }
+
+    /** The picture a turn was made for is over. Caller holds [lock]. */
+    private fun _dropTurn() {
+        if (quarterTurns == 0) return
+        Log.i(TAG, "picture back to 0 degrees: the stream it was turned for is over")
+        _setTurns(0)
+    }
+
     private var _framesThisSec = 0
     private var _bytesThisSec = 0L
     private var _lastStatReset = 0L
@@ -122,9 +194,44 @@ class VideoRenderer {
     private var _ptsBaseUs = Long.MIN_VALUE
     private var _wallBaseNs = 0L
 
-    fun setResolution(w: Int, h: Int) {
+    /**
+     * Frame size of the stream. A change (iPhone rotation, another device taking over) always arrives
+     * as a new SPS/PPS followed by an IDR, so the decoder and everything cached for the old size are
+     * dropped here and the next frame starts a decoder configured for the new size. Keeping the old
+     * decoder is not an option on this Amlogic codec: when its configured size and the stream's coded
+     * size differ it accepts input and never emits a frame.
+     *
+     * A turn made with [rotate] was for the picture of the old size and ends with it. It survives a
+     * stream that restarts at the same size, which is what an iPhone sends when a clip is paused and
+     * played again; dropping the turn there (tried on the box) made the viewer turn the clip again after
+     * every pause. The price: a clip left for another one of the same size keeps the turn.
+     */
+    fun setResolution(w: Int, h: Int) = synchronized(lock) {
+        if (w == videoWidth && h == videoHeight) return@synchronized
+        _dropTurn()
+        Log.i(TAG, "resolution ${videoWidth}x${videoHeight} -> ${w}x${h}")
         videoWidth = w
         videoHeight = h
+        _endStream()
+    }
+
+    /**
+     * The mirror stream ended or the sender disconnected. The next stream starts with its own SPS/PPS +
+     * IDR and maybe another size.
+     */
+    fun endSession() = synchronized(lock) {
+        _endStream()
+        _dropTurn()
+    }
+
+    /** Forget everything tied to the current stream. Caller holds [lock]. */
+    private fun _endStream() {
+        stopCodec()
+        cachedKeyframe = null
+        _clearStreamLog()
+        _consecutiveRestarts = 0
+        _healthySecs = 0
+        _codecRetryAtMs = 0L
     }
 
     fun setSurface(surface: Surface?) = synchronized(lock) {
@@ -132,15 +239,75 @@ class VideoRenderer {
         this.surface = surface
         if (!changed) return@synchronized
         if (codec != null) stopCodec()
+        _codecRetryAtMs = 0L
         // Proactively bootstrap on a fresh surface: if the stream already started (we have a cached
         // keyframe + known resolution) but the source isn't sending a new frame yet (static screen),
-        // start the decoder now and feed the keyframe so the first connect shows an image instead of
-        // staying black until the next IDR / reconnect.
-        if (surface != null && cachedKeyframe != null && videoWidth > 0 && videoHeight > 0) {
-            startCodec(cachedKeyframeH265)
-            cachedKeyframe?.let { _enqueue(it, cachedKeyframePts / 1000) }
+        // start the decoder now and replay the stream so far, so the first connect shows an image
+        // instead of staying black until the next frame / reconnect.
+        if (surface != null && cachedKeyframe != null && videoWidth > 0 && videoHeight > 0 &&
+            _startCodecSafely(cachedKeyframeH265)) {
+            _primeDecoder(cachedKeyframeH265)
             _pumpInputs()
         }
+    }
+
+    /**
+     * Start the decoder without letting a failure escape: this runs on the main thread (setSurface) and
+     * on the JNI mirror thread, and an exception from MediaCodec/EGL would crash the app or be silently
+     * swallowed by JNI with half-built state left behind. A failed start is retried after a short pause
+     * rather than on every frame. Caller holds [lock].
+     */
+    private fun _startCodecSafely(h265: Boolean): Boolean {
+        if (SystemClock.elapsedRealtime() < _codecRetryAtMs) return false
+        return try {
+            startCodec(h265)
+            codec != null
+        } catch (e: Exception) {
+            Log.e(TAG, "decoder start failed, retrying in ${CODEC_RETRY_MS}ms", e)
+            stopCodec()
+            _codecRetryAtMs = SystemClock.elapsedRealtime() + CODEC_RETRY_MS
+            false
+        }
+    }
+
+    /**
+     * Hand a just-started decoder the cached keyframe and, when the stream log is complete, every frame
+     * since it. With the whole stream replayed the decoder is in sync and live frames follow directly.
+     * Otherwise it only shows the (stale) keyframe and live frames are held back until the source's next
+     * IDR. Caller holds [lock].
+     */
+    private fun _primeDecoder(h265: Boolean) {
+        val keyframe = cachedKeyframe?.takeIf { cachedKeyframeH265 == h265 }
+        val inSync = keyframe != null && streamLogComplete
+        if (keyframe != null) {
+            pendingFrames.addLast(Frame(keyframe, cachedKeyframePts / 1000))
+            if (inSync) pendingFrames.addAll(streamLog)
+            _pendingDepth = pendingFrames.size
+        }
+        _waitingForKeyframe = !inSync
+        Log.i(TAG, "decoder primed: ${pendingFrames.size} frames, ${if (inSync) "in sync" else "waiting for keyframe"}")
+        // The stream's parameter sets lead the keyframe. They say how many frames the decoder may hold
+        // back before it shows one, which is worth being able to read when the picture runs late.
+        if (keyframe != null) {
+            Log.i(TAG, "keyframe head: " + keyframe.take(KEYFRAME_HEAD_BYTES).joinToString("") { "%02x".format(it) })
+        }
+    }
+
+    /** Append a non-key frame to the stream log; drop the log once it outgrows its bounds. Caller holds [lock]. */
+    private fun _logFrame(data: ByteArray, ptsUs: Long) {
+        if (!streamLogComplete) return
+        if (streamLog.size >= STREAM_LOG_MAX_FRAMES || streamLogBytes + data.size > STREAM_LOG_MAX_BYTES) {
+            _clearStreamLog()
+            return
+        }
+        streamLog.addLast(Frame(data, ptsUs))
+        streamLogBytes += data.size
+    }
+
+    private fun _clearStreamLog() {
+        streamLog.clear()
+        streamLogBytes = 0L
+        streamLogComplete = false
     }
 
     private fun _updateStats(size: Int) {
@@ -186,33 +353,36 @@ class VideoRenderer {
             } else {
                 _waitingSecs = 0
             }
-            if (outputThisSec > 0L) _consecutiveRestarts = 0   // confirmed recovery (decoder producing)
+            // Recovery is confirmed by sustained output only. A single output frame proves nothing: every
+            // restart decodes its bootstrap keyframe, which used to reset the cap and let restarts loop.
+            if (outputThisSec > 0L && !_waitingForKeyframe && ++_healthySecs >= HEALTHY_SECS) {
+                _consecutiveRestarts = 0
+            }
             // A real wedge = "fed the codec but it emitted NO output at all" (not merely "didn't display").
             // While _waitingForKeyframe we deliberately SKIP feeding (waiting for a clean IDR), so nothing
             // is produced by design — NOT a stall. During latency catch-up we produce output but skip
             // displaying it — also NOT a stall (outputThisSec>0). Only zero decoder output while frames
-            // arrive is a genuine wedge.
-            if (fps > 0 && outputThisSec == 0L && !_waitingForKeyframe) {
+            // arrive is a genuine wedge. This path catches a decoder that still takes input; one that
+            // stops taking input fills the backlog instead and is caught in _enqueue. With no decoder at
+            // all (no surface yet) there is nothing to be stuck: frames go to the stream log.
+            if (running && fps > 0 && outputThisSec == 0L && !_waitingForKeyframe) {
                 _stalledSecs++
-                // Recover faster: detect the stall at 2s (was 3s) so a burst-induced freeze clears
-                // before the user reaches for reconnect. Allow more restart attempts (6, was 4) — each
-                // restart re-bootstraps from the cached keyframe, which often un-sticks the decoder
-                // without a manual reconnect. A true HW wedge still ultimately needs a client reconnect.
-                if (_stalledSecs >= 2 && _consecutiveRestarts < 6) {
-                    _stallRestartNeeded = true
-                    _consecutiveRestarts++
-                    Log.w(TAG, "decoder stall (${_stalledSecs}s, restart #$_consecutiveRestarts: fed=$fps queued=$queuedThisSec) -> restarting codec")
-                } else if (_consecutiveRestarts >= 6) {
-                    Log.w(TAG, "decoder wedged after $_consecutiveRestarts restarts; needs client reconnect")
-                }
+                // Detect the stall at 2s so a burst-induced freeze clears before the user reaches for
+                // reconnect. Each restart re-bootstraps from the cached keyframe, which often un-sticks
+                // the decoder. A true HW wedge still ultimately needs a client reconnect.
+                if (_stalledSecs >= 2) _requestRestart("no output for ${_stalledSecs}s, fed=$fps queued=$queuedThisSec")
             } else {
                 _stalledSecs = 0
             }
+            // The GL stage gave up (it stops drawing after an error) while the decoder keeps producing
+            // into it: the picture is frozen although every counter looks healthy. Rebuild the path.
+            if (glSharpen?.isValid == false) _requestRestart("GL stage failed")
             // always-on lightweight diagnostic: fed vs rendered tells us if frames arrive but never
             // reach the surface (decoder stall) vs simply aren't being sent (source idle)
             Log.i(TAG, "video: fed/s=$fps out/s=$outputThisSec shown/s=$renderedThisSec bitrate=${bitrateBps / 1000}kbps " +
                 "queue=$_pendingDepth totalFed=$frameCount totalShown=$_renderedTotal dropped=$droppedFrames " +
-                "codec=$codecName ${videoWidth}x${videoHeight}")
+                "codec=$codecName ${videoWidth}x${videoHeight} " +
+                "late(ms avg/max): arrive=${arriveLate.drain()} decoded=${decodedLate.drain()} drawn=${drawnLate.drain()}")
             _framesThisSec = 0
             _bytesThisSec = 0
             _lastStatReset = now
@@ -234,41 +404,46 @@ class VideoRenderer {
 
     fun feedFrame(data: ByteArray, ntpTimeNs: Long, isH265: Boolean) {
         _updateStats(data.size)
-
-        // always cache keyframes, even without a surface
-        if (_isKeyframe(data, isH265)) {
-            cachedKeyframe = data.copyOf()
-            cachedKeyframePts = ntpTimeNs
-            cachedKeyframeH265 = isH265
-        }
+        arriveLate.add(ntpTimeNs / 1_000_000)
+        val isKey = _isKeyframe(data, isH265)
 
         synchronized(lock) {
-            if (surface == null) return
+            // always cache keyframes, even without a surface (the array is ours: JNI builds one per frame)
+            val ptsUs = ntpTimeNs / 1000
+            if (isKey) {
+                cachedKeyframe = data
+                cachedKeyframePts = ntpTimeNs
+                cachedKeyframeH265 = isH265
+                _clearStreamLog()
+                streamLogComplete = true
+            } else {
+                _logFrame(data, ptsUs)
+            }
 
             // watchdog-triggered recovery: tear down the wedged codec so the block below restarts it
-            // and re-bootstraps from the cached keyframe.
             if (_stallRestartNeeded) {
                 _stallRestartNeeded = false
                 _stalledSecs = 0
                 stopCodec()
             }
 
-            // (re)start codec on first frame or codec/profile switch
+            if (surface == null) return   // nothing to decode into yet; the frame is in the stream log
+
+            // (Re)start the decoder on the first frame or a codec switch. Priming hands it the stream
+            // so far, and this frame is already part of that (cached or logged above).
             if (codec == null || isH265 != currentH265) {
-                stopCodec()
-                startCodec(isH265)
-                // bootstrap the fresh decoder with the cached keyframe so it shows a frame
-                // immediately, then resync to the source's next real IDR before decoding live frames
-                cachedKeyframe?.let { kf ->
-                    if (cachedKeyframeH265 == isH265) _enqueue(kf, cachedKeyframePts / 1000)
+                if (codec != null) stopCodec()
+                if (_startCodecSafely(isH265)) {
+                    _primeDecoder(isH265)
+                    _pumpInputs()
                 }
-                _waitingForKeyframe = true
+                return
             }
 
             // resync gate: until a fresh keyframe arrives, skip frames instead of feeding P-frames
             // onto a broken reference chain (which causes cursor trails and re-stalls)
             if (_waitingForKeyframe) {
-                if (_isKeyframe(data, isH265)) {
+                if (isKey) {
                     _waitingForKeyframe = false
                 } else {
                     _pumpInputs()   // still push any already-queued bootstrap keyframe
@@ -276,9 +451,22 @@ class VideoRenderer {
                 }
             }
 
-            _enqueue(data, ntpTimeNs / 1000)
+            _enqueue(data, ptsUs, isKey)
             _pumpInputs()
         }
+    }
+
+    /** Ask for the stuck decoder to be replaced on the next frame, at most [MAX_RESTARTS] times in a row. */
+    private fun _requestRestart(reason: String) {
+        if (_stallRestartNeeded) return
+        if (_consecutiveRestarts >= MAX_RESTARTS) {
+            Log.w(TAG, "decoder stuck ($reason) after $_consecutiveRestarts restarts; needs client reconnect")
+            return
+        }
+        _consecutiveRestarts++
+        _healthySecs = 0
+        _stallRestartNeeded = true
+        Log.w(TAG, "decoder stuck ($reason) -> restart #$_consecutiveRestarts")
     }
 
     /**
@@ -291,26 +479,44 @@ class VideoRenderer {
      * hard resync — that is rare and unavoidable. Caller holds [lock]; lock.wait() releases it so the
      * codec's input/output callbacks can run and drain the queue, then notifyAll() wakes us.
      */
-    private fun _enqueue(data: ByteArray, ptsUs: Long) {
+    private fun _enqueue(data: ByteArray, ptsUs: Long, isKey: Boolean) {
         if (pendingFrames.size >= MAX_PENDING) {
-            var waitedMs = 0
-            while (pendingFrames.size >= MAX_PENDING && waitedMs < BACKPRESSURE_MAX_MS && codec != null) {
+            // Wait while the decoder keeps draining; the clock only runs while it takes nothing. A long
+            // backlog that is being worked off (the stream log replayed into a fresh decoder) is progress,
+            // not a wedge.
+            val waitingOn = codec
+            var stuckMs = 0
+            var lastSize = pendingFrames.size
+            while (pendingFrames.size >= MAX_PENDING && stuckMs < BACKPRESSURE_MAX_MS && codec === waitingOn) {
                 try { lock.wait(20) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
-                waitedMs += 20
+                stuckMs = if (pendingFrames.size < lastSize) 0 else stuckMs + 20
+                lastSize = pendingFrames.size
             }
+            // The wait gives up the lock, and the main thread may have swapped the surface meanwhile:
+            // the decoder this frame was meant for is gone. Its successor was primed from the stream
+            // log, which already holds this frame, so queueing it again would decode it twice.
+            if (codec !== waitingOn) return
             if (pendingFrames.size >= MAX_PENDING) {
-                // Still full after the cap → hard-resync: drop the backlog and wait for the next keyframe.
-                // Rare (only a genuine decoder stall). We deliberately do NOT force a codec restart here:
-                // restart-on-overflow thrashes (the fresh codec needs an IDR + re-init time before it can
-                // output, but frames pile up again immediately → restart again → the decoder never gets to
-                // stabilise). The stall watchdog handles a truly stuck decoder; a hardware-degraded decoder
-                // (after long box uptime) needs a box reboot, not a software restart.
+                // Nothing drained for the whole cap → the decoder is genuinely wedged (not mere
+                // backpressure). Hard-resync: drop the backlog and wait for the next keyframe. This is
+                // the ONLY path that ever drops a mirror frame.
                 pendingFrames.clear()
                 _pendingDepth = 0
-                _waitingForKeyframe = true
                 droppedFrames++
-                Log.w(TAG, "backlog full ${BACKPRESSURE_MAX_MS}ms -> hard resync to keyframe")
-                return
+                Log.w(TAG, "decoder wedged (backlog stuck ${BACKPRESSURE_MAX_MS}ms) -> hard resync to keyframe")
+                // A decoder that has stopped returning input buffers leaves the per-second watchdog
+                // blind: this thread is either blocked here or skipping frames for the keyframe wait, so
+                // the stall counter never reaches its threshold. A first stall may be a hiccup the
+                // decoder recovers from by itself (it keeps its reference frames, a restart loses them).
+                // A second one with no output at all in between means it is not coming back.
+                if (_outputTotal == _outputAtLastResync) _requestRestart("backlog stuck twice, no output in between")
+                _outputAtLastResync = _outputTotal
+                // A keyframe needs nothing before it: queue it into the emptied backlog instead of
+                // throwing away the very frame the resync would then wait for.
+                if (!isKey) {
+                    _waitingForKeyframe = true
+                    return
+                }
             }
         }
         pendingFrames.addLast(Frame(data, ptsUs))
@@ -325,15 +531,32 @@ class VideoRenderer {
             val idx = availableInputs.pollFirst()
             val frame = pendingFrames.pollFirst()
             try {
-                val buf = c.getInputBuffer(idx) ?: continue
+                val buf = c.getInputBuffer(idx)
+                if (!_inputCapacityLogged && buf != null) {
+                    _inputCapacityLogged = true
+                    Log.i(TAG, "decoder input buffer capacity=${buf.capacity()} first frame=${frame.data.size}")
+                }
+                if (buf == null || frame.data.size > buf.capacity()) {
+                    // Cannot be queued. Keep the buffer index for the next frame; the lost frame breaks
+                    // the reference chain, so drop what depends on it and resync on a keyframe.
+                    Log.e(TAG, "frame of ${frame.data.size} bytes does not fit input buffer (${buf?.capacity()}), dropped")
+                    availableInputs.addFirst(idx)
+                    pendingFrames.clear()
+                    _waitingForKeyframe = true
+                    droppedFrames++
+                    drained = true
+                    break
+                }
                 buf.clear()
                 buf.put(frame.data)
                 c.queueInputBuffer(idx, 0, frame.data.size, frame.ptsUs, 0)
                 _queuedTotal++
                 drained = true
-            } catch (e: IllegalStateException) {
-                // codec was torn down mid-feed; stop touching it
-                Log.w(TAG, "queueInputBuffer failed (codec stopping): ${e.message}")
+            } catch (e: Exception) {
+                // codec was torn down mid-feed or is in an error state; stop touching it. Catching only
+                // IllegalStateException let anything else escape into the codec callback thread (app
+                // crash) or into JNI (swallowed, with the input buffer index lost for good).
+                Log.w(TAG, "queueInputBuffer failed (codec stopping): $e")
                 return
             }
         }
@@ -403,6 +626,12 @@ class VideoRenderer {
         // path for a 1080p stream. ("low-latency"/"vdec-lowlatency" in that file are gated to MediaTek
         // decoders only, NOT Amlogic, so we don't set them here.) Harmless if the decoder ignores the key.
         format.setInteger("4k-osd", 0)
+        // The box's Amlogic decoder lists this option itself when it is created (logcat, tag
+        // OMX-VENDOR-EXT: "vendor.low-latency{{ enable : Int32 }}"). Without it the decoder gave a frame
+        // back about 90 ms after it went in at 60 fps (measured on the box, 2026-12-26), although the
+        // streams of both a Mac and an iPhone declare that frames are never reordered. A decoder that
+        // does not know the key ignores it.
+        format.setInteger("vendor.low-latency.enable", 1)
         if (operatingRateHint && android.os.Build.VERSION.SDK_INT >= 23) {
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
         }
@@ -424,6 +653,10 @@ class VideoRenderer {
             gl.strength = sharpenStrength
             gl.contrast = sharpenContrast
             gl.saturation = sharpenSaturation
+            gl.screenAspect = screenAspect
+            gl.videoAspect = if (videoHeight > 0) videoWidth.toFloat() / videoHeight else 0f
+            gl.quarterTurns = quarterTurns
+            gl.drawnLate = drawnLate
             try {
                 gl.init(s, alignedW, alignedH)
                 glSharpen = gl
@@ -449,6 +682,10 @@ class VideoRenderer {
         val c = MediaCodec.createDecoderByType(mime)
         Log.i(TAG, "Decoder: default-hw($mime)")
         c.setCallback(object : MediaCodec.Callback() {
+            // Outputs skipped in a row for latency catch-up. Starts at the limit so a fresh decoder
+            // shows its first frame at once. Only touched on this codec's callback thread.
+            private var skippedInRow = CATCHUP_SHOW_EVERY
+
             override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                 synchronized(lock) {
                     if (codec !== mc) return
@@ -462,15 +699,20 @@ class VideoRenderer {
                 try {
                     if (codec !== mc) { mc.releaseOutputBuffer(index, false); return }
                     _outputTotal++   // decoder produced output (watchdog liveness, counts even if skipped)
+                    decodedLate.add(info.presentationTimeUs / 1000)
                     // Latency catch-up: if input frames are still backlogged, this decoded frame is
                     // already stale -> release WITHOUT displaying to fast-forward to the newest frame.
                     // The decoder already decoded it so the reference chain stays intact (no corruption);
                     // we just skip showing an out-of-date frame. Keeps input->display latency low during
-                    // macOS bursts without ever dropping an INPUT frame.
-                    if (_pendingDepth > LATENCY_SKIP_THRESHOLD) {
+                    // macOS bursts without ever dropping an INPUT frame. Every CATCHUP_SHOW_EVERY-th frame
+                    // is shown anyway, so a long catch-up (stream log replay) fast-forwards on screen
+                    // instead of staying black or frozen until it is done.
+                    if (_pendingDepth > LATENCY_SKIP_THRESHOLD && skippedInRow < CATCHUP_SHOW_EVERY) {
+                        skippedInRow++
                         mc.releaseOutputBuffer(index, false)
                         return
                     }
+                    skippedInRow = 0
                     if (scheduledOutputBufferRelease) {
                         val ptsUs = info.presentationTimeUs
                         synchronized(lock) {
@@ -498,12 +740,22 @@ class VideoRenderer {
             }
         }, Handler(thread.looper))
 
-        c.configure(format, decodeTarget, null, 0)
-        c.start()
+        try {
+            c.configure(format, decodeTarget, null, 0)
+            c.start()
+        } catch (e: Exception) {
+            // Free the hardware decoder instance now: the box has very few, and a leaked one makes
+            // every later start fail too.
+            try { c.release() } catch (_: Exception) {}
+            throw e
+        }
         codec = c
         codecName = if (h265) "H.265" else "H.264"
         running = true
-        Log.i(TAG, "Video codec started (async): $mime ${videoWidth}x${videoHeight}")
+        _stalledSecs = -1   // one extra second before the watchdog may call a fresh decoder stuck
+        _inputCapacityLogged = false
+        Log.i(TAG, "Video codec started (async): $mime ${videoWidth}x${videoHeight} coded=${alignedW}x${alignedH} " +
+            "path=${if (glSharpen != null) "gl" else "direct"}")
     }
 
     private fun stopCodec() {
@@ -512,6 +764,7 @@ class VideoRenderer {
         _stallRestartNeeded = false
         _waitingForKeyframe = false
         _waitingSecs = 0
+        _outputAtLastResync = -1L
         _renderedAtLastReset = _renderedTotal
         _outputAtLastReset = _outputTotal
         _pendingDepth = 0
@@ -523,27 +776,46 @@ class VideoRenderer {
         _wallBaseNs = 0L
         val c = codec
         codec = null   // null first so in-flight callbacks bail out (they check codec !== mc)
-        c?.let {
-            try {
-                it.setCallback(null)
-                it.stop()
-                it.release()
-            } catch (_: Exception) {}
-        }
+        if (c != null) _stopAndRelease(c)
         callbackThread?.quitSafely()
         callbackThread = null
         availableInputs.clear()
         pendingFrames.clear()
         // Release the GL stage AFTER the codec has been fully stopped. This ensures no
         // in-flight onOutputBufferAvailable call is still rendering into the OES texture when
-        // we tear down the EGL context.
-        glSharpen?.release()
+        // we tear down the EGL context. Clear the field first: release() marks the stage invalid while it
+        // waits for the GL thread, and the watchdog must not read that as a failed stage.
+        val gl = glSharpen
         glSharpen = null
+        gl?.release()
+    }
+
+    /**
+     * Stop and free a decoder, each step on its own so that neither can skip the other. They used to
+     * share one try block behind setCallback(null), which MediaCodec rejects on a running codec
+     * (IllegalStateException): stop() and release() were never reached and every "stopped" decoder
+     * stayed alive, holding the hardware decoder until the garbage collector got to it. The work runs
+     * on its own thread and is waited for with a limit, because stop() can hang on a decoder that is
+     * truly stuck and the caller holds [lock] (mirror thread or main thread).
+     */
+    private fun _stopAndRelease(c: MediaCodec) {
+        val done = CountDownLatch(1)
+        Thread({
+            try { c.stop() } catch (e: Exception) { Log.w(TAG, "decoder stop failed: $e") }
+            try { c.release() } catch (e: Exception) { Log.w(TAG, "decoder release failed: $e") }
+            done.countDown()
+        }, "VideoCodecRelease").start()
+        try {
+            if (!done.await(CODEC_STOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                Log.e(TAG, "decoder did not stop within ${CODEC_STOP_TIMEOUT_MS}ms, moving on without it")
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     fun release() = synchronized(lock) {
-        stopCodec()
-        cachedKeyframe = null
+        _endStream()
         fps = 0; bitrateBps = 0; frameCount = 0; codecName = ""
         droppedFrames = 0; framePacingJitterUs = 0
         _framesThisSec = 0; _bytesThisSec = 0
@@ -591,6 +863,15 @@ class VideoRenderer {
     companion object {
         private const val TAG = "VideoRenderer"
         private const val BENCH_TAG = "BENCHMARK"
+        // Stream log bounds: about 5 s at 60 fps, capped in bytes too.
+        private const val STREAM_LOG_MAX_FRAMES = 300
+        private const val STREAM_LOG_MAX_BYTES = 16L * 1024 * 1024
+        private const val CODEC_STOP_TIMEOUT_MS = 2000L
+        private const val CATCHUP_SHOW_EVERY = 30
+        private const val KEYFRAME_HEAD_BYTES = 96
+        private const val CODEC_RETRY_MS = 1000L
+        private const val MAX_RESTARTS = 6
+        private const val HEALTHY_SECS = 5
 
         fun supportsH265(): Boolean {
             val list = MediaCodecList(MediaCodecList.ALL_CODECS)

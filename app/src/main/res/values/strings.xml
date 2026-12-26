@@ -28,6 +28,7 @@
 
     <!-- Content descriptions -->
     <string name="cd_pip">Picture-in-Picture</string>
+    <string name="cd_rotate">Rotate picture</string>
     <string name="cd_fullscreen">Fullscreen</string>
     <string name="cd_exit_fullscreen">Exit fullscreen</string>
     <string name="cd_cover_art">Cover art</string>
@@ -74,6 +75,8 @@
     <string name="setting_idle_preview_desc">Show video surface while waiting for a connection</string>
     <string name="setting_auto_fullscreen">Enter fullscreen automatically</string>
     <string name="setting_auto_fullscreen_desc">Enter fullscreen when a client connects</string>
+    <string name="setting_auto_fill">Fill the screen when the bars are black</string>
+    <string name="setting_auto_fill_desc">Zoom a picture that does not have the screen\'s shape, such as a film on a phone held sideways, until it fills the screen. The whole picture comes back as soon as anything shows in the part that was cut off.</string>
     <string name="setting_auto_audio_mode">Enter audio mode automatically</string>
     <string name="setting_auto_audio_mode_desc">Skip the prompt when switching to audio mode</string>
     <string name="setting_launch_on_connect">Open this application on connect</string>

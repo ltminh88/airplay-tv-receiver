@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <android/log.h>
+#include <sys/system_properties.h>
 
 extern "C" {
 #include "raop.h"
@@ -30,7 +31,19 @@ typedef struct {
     android_callback_ctx_t cb_ctx;
     raop_callbacks_t callbacks;
     char hw_addr[6];
+    unsigned short port;   /* the port the server listens on, 0 before nativeStart */
 } server_ctx_t;
+
+/* UxPlay log level: errors only, unless raised for a debugging session with
+ * `adb shell setprop debug.airplay.log 7` (7 = debug) before the server starts. */
+static int _uxplay_log_level() {
+    char value[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("debug.airplay.log", value) > 0) {
+        int level = atoi(value);
+        if (level >= LOGGER_EMERG && level <= LOGGER_DEBUG) return level;
+    }
+    return LOGGER_ERR;
+}
 
 static void _log_callback(void *cls, int level, const char *msg) {
     int prio = ANDROID_LOG_DEBUG;
@@ -69,7 +82,8 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeInit(
         return 0;
     }
 
-    raop_set_log_level(ctx->raop, 3); /* INFO */
+    ctx->cb_ctx.raop = ctx->raop;
+    raop_set_log_level(ctx->raop, _uxplay_log_level());
     raop_set_log_callback(ctx->raop, _log_callback, NULL);
 
     /* Init2 with device_id and keyfile */
@@ -129,6 +143,7 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeStart(
         return -1;
     }
 
+    ctx->port = port;
     LOGI("AirPlay server started on port %d", port);
 
     /* Register dnssd records (stored in shim, Kotlin reads them) */
@@ -155,6 +170,29 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeStop(
         dnssd_unregister_raop(ctx->dnssd);
         dnssd_unregister_airplay(ctx->dnssd);
     }
+}
+
+/* Close every connection after a sender was lost, then listen again on the same port. This is what
+ * UxPlay's own conn_reset leads to (raop_stop_httpd, raop_start_httpd): stopping the httpd thread
+ * destroys all connections, each one ending through conn_destroy. It joins UxPlay's threads, so it
+ * must not be called from one of them (a callback). mDNS registration is untouched: same port. */
+extern "C"
+JNIEXPORT jint JNICALL
+Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeResetConnections(
+        JNIEnv *env, jobject thiz, jlong handle) {
+
+    server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
+    if (!ctx || !ctx->raop || ctx->port == 0) return -1;
+
+    raop_stop_httpd(ctx->raop);
+    unsigned short port = ctx->port;
+    if (raop_start_httpd(ctx->raop, &port) < 0) {
+        LOGE("raop_start_httpd failed after a connection reset");
+        return -1;
+    }
+    ctx->port = port;
+    LOGI("connections reset, listening again on port %d", port);
+    return (jint)port;
 }
 
 extern "C"
@@ -185,9 +223,24 @@ Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeSetDisplaySize(
     server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
     if (!ctx || !ctx->raop) return;
 
+    ctx->cb_ctx.display_w = w;
+    ctx->cb_ctx.display_h = h;
     raop_set_plist(ctx->raop, "width", w);
     raop_set_plist(ctx->raop, "height", h);
     raop_set_plist(ctx->raop, "refreshRate", fps);
+}
+
+/* Display size for an iPhone, see _report_client_request. 0 x 0: the same size as any sender. */
+extern "C"
+JNIEXPORT void JNICALL
+Java_io_github_jqssun_airplay_bridge_NativeBridge_nativeSetPhoneDisplaySize(
+        JNIEnv *env, jobject thiz, jlong handle, jint w, jint h) {
+
+    server_ctx_t *ctx = (server_ctx_t *)(intptr_t)handle;
+    if (!ctx) return;
+
+    ctx->cb_ctx.phone_w = w;
+    ctx->cb_ctx.phone_h = h;
 }
 
 /* Returns a HashMap<String, String> of TXT records */

@@ -16,9 +16,12 @@ object NativeBridge {
 
     external fun nativeStart(handle: Long, port: Int): Int
     external fun nativeStop(handle: Long)
+    /** Closes every connection and listens again on the same port; the port, or -1. Not from a callback. */
+    external fun nativeResetConnections(handle: Long): Int
     external fun nativeDestroy(handle: Long)
 
     external fun nativeSetDisplaySize(handle: Long, w: Int, h: Int, fps: Int)
+    external fun nativeSetPhoneDisplaySize(handle: Long, w: Int, h: Int)
     external fun nativeSetPlist(handle: Long, key: String, value: Int)
     external fun nativeSetH265Enabled(handle: Long, enabled: Boolean)
     external fun nativeSetCodecs(handle: Long, alac: Boolean, aac: Boolean)

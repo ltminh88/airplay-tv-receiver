@@ -6,6 +6,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
@@ -13,6 +14,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -367,6 +369,8 @@ private fun FullscreenVideo(
     val videoResolution by viewModel.videoResolution.collectAsState()
     val debugEnabled by viewModel.debugEnabled.collectAsState()
     val debugInfo by viewModel.debugInfo.collectAsState()
+    val autoFill by viewModel.autoFill.collectAsState()
+    val canFillScreen by viewModel.canFillScreen.collectAsState()
 
     Box(
         modifier = Modifier.fillMaxSize().background(Color.Black),
@@ -375,16 +379,23 @@ private fun FullscreenVideo(
         MirroringView(
             onSurfaceAvailable = onSurfaceAvailable,
             onSurfaceDestroyed = onSurfaceDestroyed,
-            aspectRatio = aspectRatio
+            aspectRatio = aspectRatio,
+            fill = autoFill && canFillScreen
         )
         Row(modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
-            IconButton(onClick = onPip) {
+            OverlayButton(onClick = { viewModel.rotateVideo() }) {
+                Icon(
+                    Icons.Default.Rotate90DegreesCcw, contentDescription = stringResource(R.string.cd_rotate),
+                    tint = Color.White.copy(alpha = 0.7f)
+                )
+            }
+            OverlayButton(onClick = onPip) {
                 Icon(
                     painterResource(R.drawable.ic_pip), contentDescription = stringResource(R.string.cd_pip),
                     tint = Color.White.copy(alpha = 0.7f)
                 )
             }
-            IconButton(onClick = onExitFullscreen) {
+            OverlayButton(onClick = onExitFullscreen) {
                 Icon(
                     Icons.Default.FullscreenExit, contentDescription = stringResource(R.string.cd_exit_fullscreen),
                     tint = Color.White.copy(alpha = 0.7f)
@@ -413,6 +424,22 @@ private fun FullscreenVideo(
             )
         }
     }
+}
+
+/**
+ * A button drawn over the video. The stock focus mark cannot be seen on a picture, so the button a TV
+ * remote has selected gets a light disc behind it.
+ */
+@Composable
+private fun OverlayButton(onClick: () -> Unit, content: @Composable () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .onFocusChanged { focused = it.isFocused }
+            .background(if (focused) Color.White.copy(alpha = 0.35f) else Color.Transparent, CircleShape),
+        content = content
+    )
 }
 
 @Composable
