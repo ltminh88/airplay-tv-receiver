@@ -6,13 +6,15 @@
 
 ## ⚡ Quick install (no build needed)
 
-1. Download the latest **`app-debug.apk`** from the [**Releases**](https://github.com/ltminh88/airplay-tv-receiver/releases) page.
+1. Download the latest **`airplay-tv-receiver-…-debug.apk`** from the [**Releases**](https://github.com/ltminh88/airplay-tv-receiver/releases) page.
 2. Sideload onto the TV box:
    ```bash
-   adb connect <box-ip>:5555          # enable "Network debugging" in Developer options first
-   adb install -r app-debug.apk
+   adb connect Android.local:5555     # or <box-ip>:5555; needs "USB debugging" on in Developer options
+   adb install -r airplay-tv-receiver-*-debug.apk
    adb shell monkey -p io.github.jqssun.airplay -c android.intent.category.LAUNCHER 1
    ```
+   Without adb: open the Releases page in a browser on the box (or copy the APK over on a USB stick), open
+   the file and allow installing from that source. Open the app once: only then does it start at boot.
 3. On the Mac/iPhone: **Screen Mirroring → "Android AirPlay"**. Done — Android 8.0+ required.
 
 ## What this fork adds (vs upstream)
@@ -64,18 +66,82 @@ adb shell monkey -p $PKG -c android.intent.category.LAUNCHER 1
 ```
 Contrast/saturation above ~115 quickly looks over-vivid/harsh on a TV; 101–102 is a calm, natural default.
 
+### iPhone: fill the TV at real 1080p
+An iPhone fits its whole 19.5:9 screen into the display size the receiver tells it, so told the TV's
+1920x1080 it sends landscape as 1920x886. With **Settings → Resolution** = Auto (the default) the receiver
+therefore tells an iPhone 2340x1080 and every other sender the TV's own size: the iPhone then sends
+2340x1080 in H.265, whose 16:9 middle is real 1920x1080, and with **Fill the screen when the bars are
+black** on, a 16:9 film covers the TV pixel for pixel. A Mac keeps getting 1920x1080 and fills the TV as
+before. A size typed in by hand is told to every sender.
+
 ## Known limitations (Amlogic box + AirPlay-1)
 
 - **Static-screen softness:** macOS sends very low bitrate (~50 kbps) when the screen is static — inherent to
   AirPlay-1 adaptive encoding (AirScreen behaves the same). GL sharpening mitigates it; it cannot be forced higher.
 - **Sustained high-motion video** (e.g. YouTube fullscreen) can still wedge the Amlogic HW decoder → disconnect +
   reconnect to clear.
-- **Boot auto-start** is implemented but the X96Air_P2 ROM does not deliver boot broadcasts to sideloaded apps —
-  open the app once after a reboot.
+- **Boot auto-start** works on the X96Air_P2: the server is up about 15 s after the home screen appears
+  and the TV stays on its launcher until a sender connects. An app that was never opened since it was
+  installed, or was force-stopped, gets no boot signal from Android: open it once.
+- **Other devices are untested.** Everything here was measured on one box (X96Air_P2, Amlogic, Android 9).
+  The APK installs on Android 8.0+ (arm64-v8a, armeabi-v7a, x86_64). With Resolution on "Auto" an iPhone
+  is asked for 2340x1080, which it sends as H.265; the app does not check that the device's H.265 decoder
+  can take that size. If an iPhone gives a black or frozen picture on another device, set Resolution to
+  the screen's size by hand (e.g. 1920x1080): the iPhone then sends H.264, at most 1920 wide. On Android
+  10+ the picture only comes up by itself when the app may "display over other apps" (see its Settings).
 - **Sharpen (unsharp) is off by default** — the Mali GPU on these boxes can't sustain the 5-tap at 1080p60 (it
   throttled display to ~35fps → lag). Colour polish (contrast/saturation) is cheap and stays at 60fps.
 
 ## Changelog
+
+### v0.2.0-tvbox (2026-12-26) — delay, lost senders, HDMI rate (measured on the X96Air_P2, wired)
+- **Less delay inside the box.** The Amlogic decoder is asked for its low-latency mode
+  (`vendor.low-latency.enable`) and the GL pass no longer waits for the display on every swap
+  (`eglSwapInterval(0)`). From a frame's arrival to the swap: 139 ms before, about 30 ms after
+  (decoder 90 → 22 ms, GL pass and swap 48 → 10 ms), nothing dropped. Other decoders ignore the option.
+- **30 Hz HDMI output is raised to 60 Hz (Amlogic boxes).** A box that follows a TV taking 4K only at
+  24–30 Hz outputs `2160p30hz`: half of a 60 fps stream is never shown and each frame is on screen
+  about 110 ms after it was drawn. The app now moves the box to a 60 Hz mode the TV offers (31 ms
+  measured at `1080p60hz`) at start and when a sender connects; setting **Raise a 30 Hz HDMI output to
+  60 Hz**, on by default. It needs Amlogic's systemcontrol service to accept the app, as on boxes whose
+  SELinux is permissive; where it cannot change the mode, the waiting screen says so and offers the
+  box's display settings. The box keeps the new mode (its "auto best resolution" is switched off).
+- **A sender that leaves the network no longer holds the session.** Any hard error on the mirror
+  stream closes the connections at once instead of leaving the last picture up until TCP gives up
+  (about ten minutes). Built; not yet seen with a real sender dropping out.
+- **Server threads survive signals.** A thread dump of the app (Android takes one for an ANR report)
+  interrupted `select()` and ended UxPlay's server thread: the name stayed advertised with nothing
+  listening. `select()`/`recv()` now carry on after `EINTR` (patched at CMake configure time).
+- **Timing in the log:** the `video:` line ends with how late frames are against the sender's time
+  stamp on arrival, after the decoder and after the swap (`late(ms avg/max)`).
+
+### v0.2.0-tvbox, continued — iPhone / multi-session fixes (2026-12-25; iPhone checked on the box; Mac: one short session)
+- **Decoders are really released.** `stopCodec()` never reached `stop()`/`release()` (a rejected
+  `setCallback(null)` in the same `try`), so every restart left the old hardware decoder alive next to the
+  new one. Inherited from upstream; affects Mac and iPhone alike.
+- **Decoder follows the stream.** It is recreated when the frame size changes (iPhone rotation, another
+  device connecting) and when the mirror stream stops; the cached keyframe is cleared with it. Before, a
+  new size was fed into the old decoder, which on the Amlogic codec accepts input and emits nothing.
+- **Decryption.** Undecryptable packets are dropped instead of fed to the decoder, and UxPlay's AES-CTR
+  state is reset when the client re-keys the mirror stream (patched at CMake configure time).
+- **GL viewport** follows the real output surface size, so portrait and rotated streams fill the view.
+- **No frames lost at session start:** the stream since the last keyframe is kept for ~5 s and replayed
+  into any decoder that starts late (surface not up yet, windowed→fullscreen swap, watchdog restart).
+- **Recovery:** the watchdog now fires on a decoder that stops taking input, no longer fires when there
+  is no decoder, the restart cap holds, and a failing decoder start no longer crashes the app.
+- **Black screen with sound on connect (iPhone):** UxPlay closed the mirror stream when the iPhone's first
+  packet was an empty "stream stops" marker; that packet is now skipped (patched at CMake configure time).
+- **Fill the screen:** a picture that is not 16:9 (a film on an iPhone held sideways) is zoomed to the full
+  TV while the part that gets cut off is black, and comes back whole when something is drawn there
+  (setting `auto_fill`, default on).
+- **Rotate button** in the fullscreen overlay, for a picture the sender delivers lying on its side (a clip
+  whose recording was started with the iPhone upright and continued with it turned). Works from a TV
+  remote: Right, then OK; the selected overlay button is highlighted.
+- **Display size per sender:** an iPhone is told its own 19.5:9 shape (2340x1080) so that it sends real
+  1080p; a Mac and everything else get the TV's size.
+- **UxPlay debug log on demand:** `adb shell setprop debug.airplay.log 7`, then restart the app.
+- **Still open:** a surface swap in mid-stream (fullscreen/PiP toggle) still restarts on a stale keyframe.
+- Details: [`docs/airplay-receiver-summary.md`](docs/airplay-receiver-summary.md).
 
 ### v0.1.0-tvbox (2026-07-02)
 Root-caused and fixed the recurring "vỡ hình" (macroblock corruption) and lag under real use (multi-pane iTerm2):
