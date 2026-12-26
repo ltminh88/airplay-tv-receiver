@@ -41,6 +41,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
     val autoFill by viewModel.autoFill.collectAsState()
     val autoAudioMode by viewModel.autoAudioMode.collectAsState()
     val launchOnConnect by viewModel.launchOnConnect.collectAsState()
+    val autoHdmi60Hz by viewModel.autoHdmi60Hz.collectAsState()
     val maxFps by viewModel.maxFps.collectAsState()
     val overscanned by viewModel.overscanned.collectAsState()
     val requirePin by viewModel.requirePin.collectAsState()
@@ -203,6 +204,13 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         if (it && !canAutoLaunch(ctx)) ctx.startActivity(_overlayIntent(ctx))
                     }
                 )
+            }
+        )
+        ListItem(
+            headlineContent = { Text(stringResource(R.string.setting_auto_hdmi_60hz)) },
+            supportingContent = { Text(stringResource(R.string.setting_auto_hdmi_60hz_desc)) },
+            trailingContent = {
+                Switch(checked = autoHdmi60Hz, onCheckedChange = { viewModel.setAutoHdmi60Hz(it) })
             }
         )
 

@@ -43,6 +43,8 @@ object Prefs {
     const val AUTO_FILL = "auto_fill"; const val DEF_AUTO_FILL = true
     const val AUTO_AUDIO_MODE = "auto_audio_mode"; const val DEF_AUTO_AUDIO_MODE = true
     const val LAUNCH_ON_CONNECT = "launch_on_connect"; const val DEF_LAUNCH_ON_CONNECT = true
+    // Amlogic boxes: leave a 24-30 Hz HDMI mode for a 60 Hz one the TV offers (see AmlogicHdmiMode).
+    const val AUTO_HDMI_60HZ = "auto_hdmi_60hz"; const val DEF_AUTO_HDMI_60HZ = true
     // GL sharpening: applies an unsharp-mask GLES2 pass between decoder and display Surface.
     // Strength is stored as int 0-100 (maps to float 0..1 in VideoRenderer) so SharedPreferences
     // sliders / ADB commands use whole-number percentages.

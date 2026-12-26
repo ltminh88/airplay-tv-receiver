@@ -147,6 +147,13 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     private val _launchOnConnect = MutableStateFlow(prefs.getBoolean(Prefs.LAUNCH_ON_CONNECT, Prefs.DEF_LAUNCH_ON_CONNECT))
     val launchOnConnect: StateFlow<Boolean> = _launchOnConnect.asStateFlow()
 
+    private val _autoHdmi60Hz = MutableStateFlow(prefs.getBoolean(Prefs.AUTO_HDMI_60HZ, Prefs.DEF_AUTO_HDMI_60HZ))
+    val autoHdmi60Hz: StateFlow<Boolean> = _autoHdmi60Hz.asStateFlow()
+
+    /** The box's HDMI mode while it runs below 50 Hz, else null (from the service). */
+    private val _slowHdmiMode = MutableStateFlow<String?>(null)
+    val slowHdmiMode: StateFlow<String?> = _slowHdmiMode.asStateFlow()
+
     // debug
     private val _debugEnabled = MutableStateFlow(prefs.getBoolean(Prefs.DEBUG_ENABLED, Prefs.DEF_DEBUG_ENABLED))
     val debugEnabled: StateFlow<Boolean> = _debugEnabled.asStateFlow()
@@ -282,6 +289,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     fun setAutoFill(v: Boolean) { _autoFill.value = v; prefs.edit().putBoolean(Prefs.AUTO_FILL, v).apply() }
     fun setAutoAudioMode(v: Boolean) { _autoAudioMode.value = v; prefs.edit().putBoolean(Prefs.AUTO_AUDIO_MODE, v).apply() }
     fun setLaunchOnConnect(v: Boolean) { _launchOnConnect.value = v; prefs.edit().putBoolean(Prefs.LAUNCH_ON_CONNECT, v).apply() }
+    fun setAutoHdmi60Hz(v: Boolean) { _autoHdmi60Hz.value = v; prefs.edit().putBoolean(Prefs.AUTO_HDMI_60HZ, v).apply() }
     fun setDebugEnabled(v: Boolean) { _debugEnabled.value = v; prefs.edit().putBoolean(Prefs.DEBUG_ENABLED, v).apply() }
     fun setDeveloperOptions(v: Boolean) {
         _developerOptions.value = v
@@ -341,6 +349,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
         service?.let {
             _serverState.value = it.serverState.value
             _connectionCount.value = it.connectionCount.value
+            _slowHdmiMode.value = it.slowHdmiMode.value
             _videoAspect.value = it.videoAspect.value
             _videoResolution.value = it.videoResolution.value
             _canFillScreen.value = it.videoRenderer.canFillScreen

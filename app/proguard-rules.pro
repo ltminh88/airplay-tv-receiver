@@ -4,3 +4,6 @@
 
 # Keep NativeBridge native methods
 -keep class io.github.jqssun.airplay.bridge.NativeBridge { *; }
+
+# Entry point of the helper process that changes the HDMI mode (started by name through app_process)
+-keep class io.github.jqssun.airplay.display.AmlogicModeCli { public static void main(java.lang.String[]); }

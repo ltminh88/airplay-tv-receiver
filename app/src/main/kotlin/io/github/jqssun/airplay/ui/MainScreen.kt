@@ -1,6 +1,9 @@
 package io.github.jqssun.airplay.ui
 
 import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Image
@@ -22,6 +25,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -209,6 +213,7 @@ private fun OverviewContent(
 ) {
     val state by viewModel.serverState.collectAsState()
     val connections by viewModel.connectionCount.collectAsState()
+    val slowHdmiMode by viewModel.slowHdmiMode.collectAsState()
     val serverName by viewModel.serverName.collectAsState()
     val videoAspect by viewModel.videoAspect.collectAsState()
     val videoResolution by viewModel.videoResolution.collectAsState()
@@ -255,6 +260,7 @@ private fun OverviewContent(
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                         )
+                        slowHdmiMode?.let { SlowHdmiModeNotice(it) }
                     }
                 }
                 if (state == ServerState.RUNNING && connections > 0) {
@@ -583,5 +589,39 @@ private fun DebugOverlay(info: DebugInfo, modifier: Modifier = Modifier) {
             Text("Audio: ${info.audioCodec}  Vol: ${info.audioVolume}%", style = style, color = color)
         }
         Text("Clients: ${info.connections}", style = style, color = color)
+    }
+}
+
+/** The box sends 24-30 pictures a second to the TV: say so, and offer the box's display settings. */
+@Composable
+private fun SlowHdmiModeNotice(mode: String) {
+    val ctx = LocalContext.current
+    Spacer(Modifier.height(16.dp))
+    Text(
+        text = stringResource(R.string.slow_hdmi_mode_notice, mode),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.error,
+        textAlign = TextAlign.Center,
+        modifier = Modifier.padding(horizontal = 24.dp)
+    )
+    TextButton(onClick = { _openDisplaySettings(ctx) }) {
+        Text(stringResource(R.string.slow_hdmi_mode_open_settings))
+    }
+}
+
+/**
+ * On Amlogic boxes the screen resolution is in their own settings app; Android's display page, which
+ * answers the same action first, does not have it.
+ */
+private fun _openDisplaySettings(ctx: Context) {
+    val general = Intent(Settings.ACTION_DISPLAY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val amlogic = Intent(general).setPackage("com.droidlogic.tv.settings")
+    for (intent in listOf(amlogic, general)) {
+        try {
+            ctx.startActivity(intent)
+            return
+        } catch (_: Exception) {
+            // not on this device: try the next one, and without any the notice alone has to do
+        }
     }
 }

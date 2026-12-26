@@ -20,6 +20,9 @@ import android.os.SystemClock
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import io.github.jqssun.airplay.display.AmlogicHdmiMode
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 import android.util.Log
 import android.view.Surface
 import androidx.core.app.NotificationCompat
@@ -58,6 +61,11 @@ class AirPlayService : Service(), RaopCallbackHandler {
 
     private val _connectionCount = MutableStateFlow(0)
     val connectionCount = _connectionCount.asStateFlow()
+
+    /** The box's HDMI mode while it runs below 50 Hz and was not raised, else null. */
+    private val _slowHdmiMode = MutableStateFlow<String?>(null)
+    val slowHdmiMode = _slowHdmiMode.asStateFlow()
+    private val _hdmiCheckRunning = AtomicBoolean(false)
 
     private val _videoAspect = MutableStateFlow(16f / 9f)
     val videoAspect = _videoAspect.asStateFlow()
@@ -267,6 +275,46 @@ class AirPlayService : Service(), RaopCallbackHandler {
         }
         promoteToForeground()
         log("Server started on port $port")
+        _checkHdmiMode()
+    }
+
+    /**
+     * A box that follows a TV limited to 4K at 30 Hz shows half the frames of a 60 fps stream, each
+     * about 80 ms later than at 60 Hz. Move it to a faster mode the TV offers, if the owner lets us.
+     * Checked at server start and again when a sender connects: a TV that was off at boot is only
+     * read by the box once it is switched on.
+     */
+    private fun _checkHdmiMode() {
+        if (!_hdmiCheckRunning.compareAndSet(false, true)) return
+        thread(name = "HdmiModeCheck") {
+            try {
+                _slowHdmiMode.value = _raiseSlowHdmiMode()
+            } finally {
+                _hdmiCheckRunning.set(false)
+            }
+        }
+    }
+
+    /** Returns the slow mode the box is left in, or null when the output is fine (now). */
+    private fun _raiseSlowHdmiMode(): String? {
+        val mode = AmlogicHdmiMode.currentMode() ?: return null
+        if (!AmlogicHdmiMode.isSlow(mode)) return null
+        val faster = AmlogicHdmiMode.fasterMode(mode, AmlogicHdmiMode.offeredModes())
+        if (faster == null) {
+            log("HDMI output is $mode and the TV offers nothing faster")
+            return mode
+        }
+        val prefs = getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(Prefs.AUTO_HDMI_60HZ, Prefs.DEF_AUTO_HDMI_60HZ)) {
+            log("HDMI output is $mode ($faster is offered, changing it is switched off)")
+            return mode
+        }
+        if (AmlogicHdmiMode.switchTo(this, faster)) {
+            log("HDMI output changed from $mode to $faster")
+            return null
+        }
+        log("HDMI output is $mode, could not change it to $faster")
+        return mode
     }
 
     private fun _failStart() {
@@ -378,6 +426,7 @@ class AirPlayService : Service(), RaopCallbackHandler {
         _connectionCount.value++
         log("Client connected (${_connectionCount.value})")
         if (!firstConnection) return
+        _checkHdmiMode()
         // conn_init is only a tcp pre-auth signal. pin-required sessions must wait for
         // onDisplayPin, otherwise the server ui can move before the client pin is current
         if (requiresPin()) return
