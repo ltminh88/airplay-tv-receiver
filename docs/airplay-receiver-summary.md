@@ -2,6 +2,19 @@
 
 Fork of `jqssun/android-airplay-server` (GPL-3.0), hardened for low-end Amlogic TV boxes.
 Branch: `feat/android-tv-render-fixes`. Validated on **X96Air_P2** (Amlogic `franklin`, Android 9 / API 28).
+Since 2026-12-28 the app runs from Android 7.0 (`minSdk 24`) and was also started on an **MXQ Pro**
+(Rockchip RK3229 `rk322x_box`, Android 7.1.2 / API 25 that calls itself 12.0, 32-bit only, Mali-400,
+1 GB of RAM that calls itself 8 GB): iPhone mirroring over the GL path, H.264 1560x720 at 60 frames a
+second fed and drawn. That box follows its TV into `4096x2160p-30` (`/sys/class/display/HDMI/mode`),
+so only 30 of those frames reach the screen until its output is set to `1920x1080p-60`; the 60 Hz
+switch in the app is Amlogic-only. With Resolution on "Auto" the app asks the sender for the box's
+1280x720 UI size. Not measured there yet: latency, a Mac as sender, a long session.
+
+Two APKs are built since then (Gradle flavors `android7`: `minSdk 24`, armeabi-v7a; `android8`:
+`minSdk 26`, three ABIs). The name in a sender's AirPlay list is no longer the fixed "Android AirPlay",
+which made two boxes on one network indistinguishable: without a name typed in Settings it is the
+box's Android device name (`Settings.Global` `device_name`), else `Build.MODEL` (`ServerName`, cut to
+50 bytes so that "<device id>@<name>" fits one DNS label). The app log has `AirPlay name: …`.
 
 ## What works
 - iPhone (iOS) + macOS screen mirroring, full **1920×1080**, hardware H.264 decode.
@@ -166,6 +179,18 @@ path, the undecryptable-packet drop, the watchdog.
   2 non-black ones switch back, so player controls that show up in the bands bring the whole picture
   back. Log: `side bands black (8% each) -> picture can fill the screen` / `bands in use -> whole
   picture`. Both directions seen on the box, also on a turned picture (`top and bottom bands black`).
+  A small thing that stands still in a band counts as black (`StillMarkFilter`, 2026-12-28): a YouTube
+  channel logo sits in the phone's right bar for the whole film and kept the picture from ever
+  filling. Each band is cut into 64 cells; a cell lit without a break for 3 s is left out, as long as
+  a band has at most 6 of them lit, so controls that come and go still bring the whole picture back.
+  Log: `still mark in the bands (3 cells) -> counts as black`, seen on the MXQ Pro with a logo of
+  about 60x60 px: the picture filled half a second later and stayed filled for the minute watched.
+  Not measured: how many cells YouTube's own controls light. Up to 6 per band, held for 3 s, would be
+  taken for a mark and cut off (to measure: hold the controls 4 s on a film without a logo and read
+  the cell count in that log line). A cell next to a logo that flickers around the 3-pixel threshold
+  would make the picture pump: `bands in use` / `side bands black` repeating while the mark stays.
+  Both bands are now read and scanned in full at every check, which costs more than before while
+  the bands are in use (a portrait phone); the cost was not measured.
 - **Rotate button** (first of the three overlay buttons; `VideoRenderer.rotate`, drawn as a UV rotation
   in `GlSharpenRenderer._drawPicture`). In the Photos video mode the iPhone composes the frame itself at
   the full advertised size. One clip arrived, every time, as a 9:16 strip with its content turned 90°

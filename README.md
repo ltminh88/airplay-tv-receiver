@@ -6,7 +6,13 @@
 
 ## ⚡ Quick install (no build needed)
 
-1. Download the latest **`airplay-tv-receiver-…-debug.apk`** from the [**Releases**](https://github.com/ltminh88/airplay-tv-receiver/releases) page.
+1. From the [**Releases**](https://github.com/ltminh88/airplay-tv-receiver/releases) page download the APK for the
+   box's Android version (Settings → About, or `adb shell getprop ro.build.version.sdk`: 24–25 is Android 7,
+   26 and up is Android 8+; some boxes claim a newer version than they run):
+   - **`airplay-tv-receiver-…-android7-debug.apk`** — Android 7.0 / 7.1 (32-bit ARM)
+   - **`airplay-tv-receiver-…-android8-and-newer-debug.apk`** — Android 8.0 and newer
+
+   The Android 8 file does not install on Android 7. Both are the same app, so one replaces the other.
 2. Sideload onto the TV box:
    ```bash
    adb connect Android.local:5555     # or <box-ip>:5555; needs "USB debugging" on in Developer options
@@ -15,7 +21,9 @@
    ```
    Without adb: open the Releases page in a browser on the box (or copy the APK over on a USB stick), open
    the file and allow installing from that source. Open the app once: only then does it start at boot.
-3. On the Mac/iPhone: **Screen Mirroring → "Android AirPlay"**. Done — Android 8.0+ required.
+3. On the Mac/iPhone: **Screen Mirroring → the box's name**. That is the box's Android "Device name",
+   else its model, so two boxes on one network show up apart; "Android AirPlay" only when the box has
+   neither. To pick another name: the app's Settings → Server name (empty brings the box's name back).
 
 ## What this fork adds (vs upstream)
 
@@ -84,7 +92,8 @@ before. A size typed in by hand is told to every sender.
   and the TV stays on its launcher until a sender connects. An app that was never opened since it was
   installed, or was force-stopped, gets no boot signal from Android: open it once.
 - **Other devices are untested.** Everything here was measured on one box (X96Air_P2, Amlogic, Android 9).
-  The APK installs on Android 8.0+ (arm64-v8a, armeabi-v7a, x86_64). With Resolution on "Auto" an iPhone
+  The Android 8 APK carries arm64-v8a, armeabi-v7a and x86_64; the Android 7 one armeabi-v7a only (it was
+  started on one box, an MXQ Pro, see `docs/airplay-receiver-summary.md`). With Resolution on "Auto" an iPhone
   is asked for 2340x1080, which it sends as H.265; the app does not check that the device's H.265 decoder
   can take that size. If an iPhone gives a black or frozen picture on another device, set Resolution to
   the screen's size by hand (e.g. 1920x1080): the iPhone then sends H.264, at most 1920 wide. On Android
@@ -191,7 +200,7 @@ A fully featured free and open-source implementation of AirPlay for Android that
 
 ## Compatibility
 
-- Android 8.0+
+- Android 7.0+
 - Devices on the same subnet
 
 ## Implementation
