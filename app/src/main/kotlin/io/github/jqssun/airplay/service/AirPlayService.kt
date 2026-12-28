@@ -33,6 +33,7 @@ import androidx.media.app.NotificationCompat as MediaNotificationCompat
 import io.github.jqssun.airplay.MainActivity
 import io.github.jqssun.airplay.Prefs
 import io.github.jqssun.airplay.R
+import io.github.jqssun.airplay.ServerName
 import io.github.jqssun.airplay.audio.DacpController
 import io.github.jqssun.airplay.audio.DmapParser
 import io.github.jqssun.airplay.audio.TrackInfo
@@ -165,8 +166,7 @@ class AirPlayService : Service(), RaopCallbackHandler {
         if (intent?.action == ACTION_START_SERVER) {
             promoteToForeground()
             val prefs = getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
-            val name = prefs.getString(Prefs.SERVER_NAME, Prefs.DEF_SERVER_NAME) ?: Prefs.DEF_SERVER_NAME
-            startServer(name, ensureServiceStarted = false)
+            startServer(prefs.getString(Prefs.SERVER_NAME, null).orEmpty(), ensureServiceStarted = false)
             if (_serverState.value != ServerState.RUNNING) stopSelf(startId)
         }
         return START_NOT_STICKY
@@ -178,7 +178,7 @@ class AirPlayService : Service(), RaopCallbackHandler {
 
     private fun startServer(name: String, ensureServiceStarted: Boolean) {
         if (_serverState.value == ServerState.RUNNING) return
-        val effectiveName = name.ifBlank { Prefs.DEF_SERVER_NAME }
+        val effectiveName = ServerName.resolve(this, name)
 
         val prefs = getSharedPreferences(Prefs.NAME, Context.MODE_PRIVATE)
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -276,6 +276,7 @@ class AirPlayService : Service(), RaopCallbackHandler {
         }
         promoteToForeground()
         log("Server started on port $port")
+        log("AirPlay name: $resolvedName")
         _checkHdmiMode()
     }
 

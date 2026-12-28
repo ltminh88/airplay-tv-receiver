@@ -7,6 +7,7 @@ import android.view.Surface
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import io.github.jqssun.airplay.Prefs
+import io.github.jqssun.airplay.ServerName
 import io.github.jqssun.airplay.audio.TrackInfo
 import io.github.jqssun.airplay.service.AirPlayService
 import io.github.jqssun.airplay.service.AirPlayService.ServerState
@@ -67,7 +68,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     private val _videoResolution = MutableStateFlow("")
     val videoResolution: StateFlow<String> = _videoResolution.asStateFlow()
 
-    private val _serverName = MutableStateFlow(prefs.getString(Prefs.SERVER_NAME, Prefs.DEF_SERVER_NAME)!!)
+    private val _serverName = MutableStateFlow(ServerName.resolve(app, prefs.getString(Prefs.SERVER_NAME, null)))
     val serverName: StateFlow<String> = _serverName.asStateFlow()
 
     // settings
@@ -250,7 +251,10 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
 
     // settings setters
     fun setServerPort(port: Int) { _serverPort.value = port; prefs.edit().putInt(Prefs.SERVER_PORT, port).apply() }
-    fun setServerName(name: String) { _serverName.value = name; prefs.edit().putString(Prefs.SERVER_NAME, name).apply() }
+    fun setServerName(name: String) {
+        _serverName.value = ServerName.resolve(getApplication(), name)
+        prefs.edit().putString(Prefs.SERVER_NAME, name).apply()
+    }
     fun setAutoStart(v: Boolean) { _autoStart.value = v; prefs.edit().putBoolean(Prefs.AUTO_START, v).apply() }
     fun setBootAutoStart(v: Boolean) { _bootAutoStart.value = v; prefs.edit().putBoolean(Prefs.BOOT_AUTO_START, v).apply() }
     fun setH265Enabled(v: Boolean) { _h265Enabled.value = v; prefs.edit().putBoolean(Prefs.H265_ENABLED, v).apply() }

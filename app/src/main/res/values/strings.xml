@@ -57,7 +57,7 @@
 
     <!-- Settings: Server -->
     <string name="setting_server_name">Server name</string>
-    <string name="setting_server_name_desc">Name shown to AirPlay clients</string>
+    <string name="setting_server_name_desc">Name shown to AirPlay clients. Leave empty to use the name of this device</string>
     <string name="setting_server_port">Server port</string>
     <string name="setting_server_port_desc">Port for the AirPlay server</string>
     <string name="setting_auto_start">Start server automatically</string>
