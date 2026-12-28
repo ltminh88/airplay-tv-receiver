@@ -1,9 +1,9 @@
 package io.github.jqssun.airplay.display
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
-import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /**
@@ -27,7 +27,7 @@ object AmlogicHdmiMode {
     private const val DROIDLOGIC_JAR = "/vendor/framework/droidlogic.jar"
     private const val JNI_LIBRARY = "libsystemcontrol_jni.so"
     private const val SMOOTH_FROM_HZ = 50
-    private const val HELPER_TIMEOUT_S = 20L
+    private const val HELPER_TIMEOUT_MS = 20_000L
     private const val RESYNC_WAIT_MS = 6_000L
     private val REFRESH = Regex("""(\d+)hz""")
 
@@ -69,7 +69,7 @@ object AmlogicHdmiMode {
             helper.environment()["CLASSPATH"] = "${context.applicationInfo.sourceDir}:$DROIDLOGIC_JAR"
             helper.environment()["LD_LIBRARY_PATH"] = libraries
             val process = helper.start()
-            if (!process.waitFor(HELPER_TIMEOUT_S, TimeUnit.SECONDS)) {
+            if (!_finished(process, HELPER_TIMEOUT_MS)) {
                 process.destroy()
                 Log.w(TAG, "mode helper did not finish")
                 return false
@@ -89,6 +89,20 @@ object AmlogicHdmiMode {
             Thread.sleep(250)
         }
         return false
+    }
+
+    /** `Process.waitFor(timeout, unit)` only exists from Android 8.0, so poll the exit value. */
+    private fun _finished(process: Process, timeoutMs: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs   // not the wall clock: NTP moves it at boot
+        while (true) {
+            try {
+                process.exitValue()
+                return true
+            } catch (_: IllegalThreadStateException) {
+                if (SystemClock.elapsedRealtime() >= deadline) return false
+                Thread.sleep(100)
+            }
+        }
     }
 
     /** `app_process` and the library folders of the userspace that has the JNI library. */

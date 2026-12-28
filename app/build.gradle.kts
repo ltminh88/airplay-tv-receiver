@@ -30,19 +30,31 @@ android {
 
     defaultConfig {
         applicationId = "io.github.jqssun.airplay"
-        minSdk = 26
         targetSdk = 35
         versionCode = 9
         versionName = "0.0.9"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-        }
 
         externalNativeBuild {
             cmake {
                 arguments += "-DANDROID_STL=c++_shared"
             }
+        }
+    }
+
+    // Two APKs from the same code, picked by the box's Android version. The native code (OpenSSL
+    // included) is compiled for the flavor's minSdk, so the android8 one cannot run on Android 7.
+    flavorDimensions += "os"
+    productFlavors {
+        create("android7") {
+            dimension = "os"
+            minSdk = 24
+            // Android 7 boxes are 32-bit; a 64-bit device runs this ABI too.
+            ndk { abiFilters += listOf("armeabi-v7a") }
+        }
+        create("android8") {
+            dimension = "os"
+            minSdk = 26
+            ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         }
     }
 
