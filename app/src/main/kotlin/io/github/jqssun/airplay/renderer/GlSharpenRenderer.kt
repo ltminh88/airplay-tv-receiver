@@ -6,6 +6,7 @@ import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import javax.microedition.khronos.egl.EGL10
@@ -117,6 +118,10 @@ class GlSharpenRenderer {
     private var brightChecksInRow: Int = 0
     private var readBuf: java.nio.ByteBuffer? = null
     private var readBytes = ByteArray(0)
+    private val cellBright = IntArray(StillMarkFilter.CELLS)
+    private val stillMark = StillMarkFilter()
+    private var stillMarkTurns = 0
+    private var stillMarkCells = 0
 
     // Full-screen quad vertex buffer, allocated ONCE in _initGl and reused every frame. The previous
     // code allocated a fresh direct ByteBuffer per frame (60/s) — that GC churn periodically stalled
@@ -455,6 +460,8 @@ class GlSharpenRenderer {
         if (_overhang(shownAspect) < MIN_OVERHANG) {
             blackChecksInRow = 0
             canFillScreen = false
+            stillMark.reset()
+            stillMarkCells = 0
             return false
         }
         if (++framesSinceFillCheck < FILL_CHECK_EVERY) return false
@@ -484,12 +491,24 @@ class GlSharpenRenderer {
 
         GLES20.glViewport(0, 0, w, h)
         _drawPicture(turns, 1f, 1f)
-        val black = if (sideBands) {
-            _isBlack(0, 0, band, h) && _isBlack(w - band, 0, band, h)
-        } else {
-            _isBlack(0, 0, w, band) && _isBlack(0, h - band, w, band)
-        }
+        val litA = if (sideBands) _brightCells(0, 0, band, h) else _brightCells(0, 0, w, band)
+        val litB = if (sideBands) _brightCells(w - band, 0, band, h) else _brightCells(0, h - band, w, band)
         GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
+
+        // A logo that stands still in a band counts as black. A turn moves it, so start over.
+        if (turns != stillMarkTurns) {
+            stillMarkTurns = turns
+            stillMark.reset()
+        }
+        val now = SystemClock.uptimeMillis()
+        val inUseA = stillMark.filter(0, litA, now)
+        val inUseB = stillMark.filter(1, litB, now)
+        val black = inUseA == 0L && inUseB == 0L
+        if ((stillMark.marks == 0) != (stillMarkCells == 0)) {
+            Log.i(TAG, if (stillMark.marks > 0) "still mark in the bands (${stillMark.marks} cells) -> counts as black"
+                else "still mark in the bands gone")
+        }
+        stillMarkCells = stillMark.marks
 
         if (black) {
             brightChecksInRow = 0
@@ -507,24 +526,37 @@ class GlSharpenRenderer {
         }
     }
 
-    /** True when the given rectangle of the back buffer is black, bar [BRIGHT_PIXELS_ALLOWED] pixels. */
-    private fun _isBlack(x: Int, y: Int, w: Int, h: Int): Boolean {
+    /**
+     * The parts of the given rectangle of the back buffer that are not black, 0 when it is all black.
+     * The rectangle is cut into [StillMarkFilter.CELLS] cells, 4 across its short side, one bit each;
+     * a cell is lit when it holds more than [BRIGHT_PIXELS_ALLOWED] bright pixels.
+     */
+    private fun _brightCells(x: Int, y: Int, w: Int, h: Int): Long {
         val bytes = w * h * 4
         val buf = readBuf?.takeIf { it.capacity() >= bytes }
             ?: java.nio.ByteBuffer.allocateDirect(bytes).also { readBuf = it; readBytes = ByteArray(bytes) }
         buf.clear()
         GLES20.glReadPixels(x, y, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         buf.get(readBytes, 0, bytes)
-        var bright = 0
+        val cols = if (w >= h) StillMarkFilter.CELLS / 4 else 4
+        val rows = StillMarkFilter.CELLS / cols
+        cellBright.fill(0)
+        var lit = 0L
         var p = 0
-        while (p < bytes) {
-            val r = readBytes[p].toInt() and 0xFF
-            val g = readBytes[p + 1].toInt() and 0xFF
-            val b = readBytes[p + 2].toInt() and 0xFF
-            if ((r > BLACK_MAX || g > BLACK_MAX || b > BLACK_MAX) && ++bright > BRIGHT_PIXELS_ALLOWED) return false
-            p += 4
+        for (py in 0 until h) {
+            val rowStart = py * rows / h * cols
+            for (px in 0 until w) {
+                val r = readBytes[p].toInt() and 0xFF
+                val g = readBytes[p + 1].toInt() and 0xFF
+                val b = readBytes[p + 2].toInt() and 0xFF
+                if (r > BLACK_MAX || g > BLACK_MAX || b > BLACK_MAX) {
+                    val cell = rowStart + px * cols / w
+                    if (++cellBright[cell] > BRIGHT_PIXELS_ALLOWED) lit = lit or (1L shl cell)
+                }
+                p += 4
+            }
         }
-        return true
+        return lit
     }
 
     /** Compile + link a GLES2 program; throws on any error. Called on GL thread. */
@@ -602,6 +634,6 @@ class GlSharpenRenderer {
         private const val CHECK_WIDTH = 480            // size of the small copy the bands are read from
         private const val CHECK_HEIGHT = 270
         private const val BLACK_MAX = 32               // 0..255, above encoder noise on a black bar
-        private const val BRIGHT_PIXELS_ALLOWED = 3    // per band, in the small copy
+        private const val BRIGHT_PIXELS_ALLOWED = 3    // per cell of a band, in the small copy
     }
 }
